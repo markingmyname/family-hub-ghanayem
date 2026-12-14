@@ -572,6 +572,9 @@
   .todo-sidebar{border-right:1px solid var(--line); padding-right:14px; min-width:0;}
   .todo-side-label{font-size:11px; font-weight:700; text-transform:uppercase; color:var(--ink-soft); margin:12px 0 6px 4px;}
   /* Shown under "My lists" when the family has no lists (also on iPhone, where the label itself is hidden). */
+  /* Family sync error line: always in the markup (see renderCloudBlock), hidden when empty. */
+  .cloud-detail{font-size:11.5px; color:var(--danger); margin:-4px 0 8px;}
+  .cloud-detail:empty{display:none;}
   .todo-side-empty{font-size:12px; color:var(--ink-soft); padding:4px 4px 2px; flex-basis:100%;}
   .todo-side-item{
     display:flex; align-items:center; gap:10px; padding:7px 10px; border-radius:9px;
@@ -2836,8 +2839,16 @@ const cloudSync = {
       const result = await this.pull(false);
       if(result === 'empty'){ await this.push(); return; }   // first device seeds the row
       if(result === 'applied'){
-        render();
+        /* Another device changed the board. Redraw, unless someone is in the
+           middle of typing or selecting text on the Settings tab: a redraw
+           there would wipe it. Then it waits for the next tick where they've
+           finished. The data is already updated either way. */
+        if(settingsInUse()) this._redrawWaiting = true;
+        else render();
         toast('Updated from another device.', 'success');
+      }else if(this._redrawWaiting && !settingsInUse()){
+        this._redrawWaiting = false;
+        render();
       }
     }catch(err){
       this.setStatus(err.offline ? 'offline' : 'error', err.message);
@@ -9115,7 +9126,7 @@ function accountBlockHtml(){
     <div class="field" style="margin:8px 0;"><label>This is me</label>
       <select id="acctPerson">${acct.personId ? '' : '<option value="">Choose who you are…</option>'}${meOptions}</select></div>
     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12.5px; color:var(--ink-soft);">
-      <span>Last sync ${escapeHtml(cloudAgoLabel())}</span>
+      <span data-live="ago">Last sync ${escapeHtml(cloudAgoLabel())}</span>
       <button class="btn btn-ghost" id="cloudSyncNow" style="font-size:12px;">🔄 Sync now</button>
     </div>
     <h4 style="font-size:13.5px; margin:14px 0 2px;">Who can sign in</h4>
@@ -9521,6 +9532,36 @@ function attachAccountHandlers(setMsg){
 /* `force` marks a redraw the person asked for. Background status updates leave
    an open form alone — a poll landing mid-keystroke used to wipe whatever was
    half-typed into it. */
+/* The panel's markup with the text inside every data-live spot removed. Two
+   renders with the same skeleton differ only in those spots. A data-live spot
+   must not contain another element of its own tag (it's matched lazily). */
+/* True while the Settings tab is open AND the person is typing in one of its
+   fields or has text selected on it. Sync uses this to hold back a redraw
+   (see cloudSync.tick). Any other tab redraws as before. */
+function settingsInUse(){
+  if(activeTab !== 'settings') return false;
+  const main = document.getElementById('mainContent');
+  if(!main) return false;
+  const el = document.activeElement;
+  if(el && main.contains(el) && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return true;
+  const sel = window.getSelection && window.getSelection();
+  return !!(sel && !sel.isCollapsed && sel.anchorNode && main.contains(sel.anchorNode));
+}
+function cloudBlockSkeleton(html){
+  return html.replace(/(<(\w+)\b[^>]*\bdata-live="[^"]*"[^>]*>)[\s\S]*?(<\/\2>)/g, '$1$3');
+}
+/* Copies each data-live spot's new contents into the panel already on screen.
+   Builds the new markup off-screen (an inert <template>, so nothing in it runs
+   or loads) and moves only those spots' contents across. */
+function patchLiveSpots(block, html){
+  const t = document.createElement('template');
+  t.innerHTML = html;
+  t.content.querySelectorAll('[data-live]').forEach(fresh=>{
+    const name = fresh.getAttribute('data-live');
+    const onScreen = block.querySelector('[data-live="' + CSS.escape(name) + '"]');
+    if(onScreen && onScreen.innerHTML !== fresh.innerHTML) onScreen.innerHTML = fresh.innerHTML;
+  });
+}
 function renderCloudBlock(force){
   const block = document.getElementById('cloudBlock');
   if(!block) return;
@@ -9555,7 +9596,7 @@ function renderCloudBlock(force){
     <div style="background:rgba(0,0,0,0.04); border-radius:8px; padding:8px 10px; margin:0 0 10px; font-size:12.5px; line-height:1.7;">
       <div>Database: <strong>${escapeHtml(cloudHost(cfg))}</strong></div>
       <div>Family: <code style="user-select:all;">${escapeHtml(cfg.familyId)}</code></div>
-      <div>This device: <code>${escapeHtml(deviceId())}</code> · last sync ${escapeHtml(cloudAgoLabel())}</div>
+      <div>This device: <code>${escapeHtml(deviceId())}</code> · <span data-live="ago-code">last sync ${escapeHtml(cloudAgoLabel())}</span></div>
     </div>
     <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
       <button class="btn btn-primary" id="cloudSyncNow">🔄 Sync now</button>
@@ -9643,17 +9684,37 @@ function renderCloudBlock(force){
       </p>
     </div>` : '';
 
-  block.innerHTML = `
-    <p style="font-size:12.5px; color:var(--ink-soft); margin:4px 0 8px;">
-      Status: <strong>${cloudStatusLabel()}</strong>${cloudSync.pendingPush && cloudSync.status !== 'live' ? ' · changes waiting to go up' : ''}
-    </p>
-    ${cloudSync.detail ? `<p style="font-size:11.5px; color:var(--danger); margin:-4px 0 8px;">${escapeHtml(cloudSync.detail)}</p>` : ''}
+  const html = `
+    <p data-live="status" style="font-size:12.5px; color:var(--ink-soft); margin:4px 0 8px;">Status: <strong>${cloudStatusLabel()}</strong>${cloudSync.pendingPush && cloudSync.status !== 'live' ? ' · changes waiting to go up' : ''}</p>
+    <p data-live="detail" class="cloud-detail">${cloudSync.detail ? escapeHtml(cloudSync.detail) : ''}</p>
     ${accountBlockHtml()}
     ${backupBlock}
     ${connectedSummary}
     ${showFormBtn}
     ${form}
     <div id="cloudStatusMsg" style="font-size:12.5px; margin-top:8px; min-height:16px;"></div>`;
+
+  /* KEEP THE PANEL USABLE WHILE SYNCING
+     Sync checks for news every CLOUD_POLL_MS (2.5 s) and each check reports a
+     status, which lands here. Rebuilding the whole panel every time closed open
+     sections, cleared selected text, swallowed taps and wiped the one-time
+     widget code. Now:
+     - Only the spots marked data-live (status line, error line, "last sync")
+       change between ticks. If everything else would come out identical, those
+       spots are updated in place and the rest of the panel is left alone.
+     - Anything else changing (sign-in, joining, a form opening) still redraws
+       the whole panel, keeping whichever sections were open. */
+  const skeleton = cloudBlockSkeleton(html);
+  if(!force && block.dataset.skeleton === skeleton){
+    patchLiveSpots(block, html);
+    return;
+  }
+  const openSections = [...block.querySelectorAll('details')].map(d=>d.open);
+  block.innerHTML = html;
+  block.dataset.skeleton = skeleton;
+  // Sections are matched by position; a redraw that adds or removes one just
+  // starts any it can't match closed.
+  block.querySelectorAll('details').forEach((d, i)=>{ if(openSections[i]) d.open = true; });
 
   const setMsg = (msg, ok)=>{
     const el = document.getElementById('cloudStatusMsg');
