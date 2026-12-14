@@ -70,6 +70,10 @@ grant execute on function family_hub_put(text, text, bigint, text) to anon, auth
 -- without being handed the whole board: this adds, and only adds. It cannot
 -- read anything back, cannot edit and cannot delete, and it quietly ignores
 -- anything already on the list, so a Shortcut is safe to run on a schedule.
+-- kind 'recipe-link' is the Share sheet Shortcut: it drops a recipe page's
+-- address into meals.inbox, where the Recipes tab offers to import it. The
+-- page itself is only ever downloaded later, by the recipe-import function,
+-- which has its own guard against private and internal addresses.
 drop function if exists family_hub_add(text, text, text, text, text, text);
 create or replace function family_hub_add(
   fid       text,
@@ -96,12 +100,19 @@ begin
   if fid is null or length(fid) < 12 then
     raise exception 'family id is too short to be safe';
   end if;
-  if kind is null or kind not in ('grocery','todo') then
-    raise exception 'kind must be grocery or todo';
+  if kind is null or kind not in ('grocery','todo','recipe-link') then
+    raise exception 'kind must be grocery, todo or recipe-link';
   end if;
 
-  clean := left(btrim(coalesce(item_name, '')), 200);
-  if clean = '' then return 'skipped'; end if;
+  -- A page address can run long; list items stay short.
+  if kind = 'recipe-link' then
+    clean := btrim(coalesce(item_name, ''));
+    if clean = '' then return 'skipped'; end if;
+    if length(clean) > 2000 or clean !~* '^https?://[^[:space:]]+$' then return 'not-a-link'; end if;
+  else
+    clean := left(btrim(coalesce(item_name, '')), 200);
+    if clean = '' then return 'skipped'; end if;
+  end if;
 
   select payload::jsonb into doc from family_hub_state where family_id = fid for update;
   if doc is null then return 'no-family'; end if;
@@ -123,6 +134,24 @@ begin
       'id', newid, 'name', clean, 'qty', '',
       'note', left(btrim(coalesce(note, '')), 300),
       'done', false, 'order', jsonb_array_length(arr)
+    ));
+
+  elsif kind = 'recipe-link' then
+    if doc->'meals' is null then doc := jsonb_set(doc, '{meals}', '{}'::jsonb); end if;
+    arr := coalesce(doc#>'{meals,inbox}', '[]'::jsonb);
+
+    -- Already waiting, or already a saved recipe: nothing to do.
+    if exists (select 1 from jsonb_array_elements(arr) i where i->>'url' = clean)
+       or exists (select 1 from family_hub_meals m
+                   where m.family_id = fid and m.source = clean and m.deleted_at is null)
+    then return 'already-there'; end if;
+    -- The inbox rides in the board, so it stays small.
+    if jsonb_array_length(arr) >= 50 then return 'inbox-full'; end if;
+
+    doc := jsonb_set(doc, '{meals,inbox}', arr || jsonb_build_object(
+      'id', newid, 'url', clean,
+      'title', left(btrim(coalesce(note, '')), 120),
+      'addedAt', to_char(now() at time zone 'utc', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
     ));
 
   else
@@ -176,7 +205,9 @@ begin
   end if;
 
   update family_hub_state
-     set payload = doc::text, rev = rev + 1, updated_by = 'reminders', updated_at = now()
+     set payload = doc::text, rev = rev + 1,
+         updated_by = case when kind = 'recipe-link' then 'share' else 'reminders' end,
+         updated_at = now()
    where family_id = fid;
   return 'added';
 end;
@@ -742,3 +773,229 @@ grant execute on function public.fh_set_member(text, text) to authenticated;
 grant execute on function public.fh_remove_member(text) to authenticated;
 grant execute on function public.fh_get_settings() to authenticated;
 grant execute on function public.fh_put_settings(jsonb) to authenticated;
+
+-- ===== Recipes (the Meals table) and recipe photos =====
+-- Recipes live here, one row each, instead of inside the board. The board is
+-- one document that every device downloads on every change; recipes with
+-- photos made it heavy and capped the family at a few dozen photos. The
+-- weekly plan, pantry and grocery list stay on the board.
+--
+-- Photos have their own table, so loading the recipe list never downloads a
+-- photo. A photo never changes once stored (a replaced photo gets a new id),
+-- which is what lets every device cache photos without them going stale.
+--
+-- Like the board, both tables are reachable only through the functions below:
+--   fh_meals(op, args, device)               signed-in (Google) members
+--   family_hub_meals(fid, op, args, device)  the older family code
+-- Both hand the actual work to fh_internal_meals, which nobody can call
+-- directly. One door per sign-in style, not one per action, so locking down
+-- the family code later is one line.
+
+create table if not exists public.family_hub_photos (
+  family_id  text not null references public.family_hub_state(family_id) on delete cascade,
+  id         text not null check (id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
+  data       text not null check (length(data) <= 700000 and data ~ '^data:image/jpeg;base64,[A-Za-z0-9+/=]+$'),
+  created_at timestamptz not null default now(),
+  primary key (family_id, id)
+);
+alter table public.family_hub_photos enable row level security;
+revoke all on table public.family_hub_photos from anon, authenticated;
+
+-- A deleted recipe keeps its row, emptied, with deleted_at set: that is how
+-- the other devices learn it is gone. Old ones are cleared out by 'prune'.
+-- A live recipe must have a name, and a photo_id must point at a stored
+-- photo of the same family; the table refuses anything else.
+create table if not exists public.family_hub_meals (
+  family_id    text not null references public.family_hub_state(family_id) on delete cascade,
+  id           text not null check (id ~ '^[A-Za-z0-9_-]{1,40}$'),
+  name         text not null default '' check (length(name) <= 120),
+  ingredients  jsonb not null default '[]'::jsonb check (jsonb_typeof(ingredients) = 'array'),
+  instructions text not null default '' check (length(instructions) <= 20000),
+  memory       text check (length(memory) <= 1000),
+  source       text check (length(source) <= 2000),
+  photo_id     text,
+  created_at   timestamptz not null default now(),
+  updated_at   timestamptz not null default now(),
+  updated_by   text not null default '',
+  deleted_at   timestamptz,
+  primary key (family_id, id),
+  foreign key (family_id, photo_id) references public.family_hub_photos (family_id, id) on delete set null (photo_id),
+  check (deleted_at is not null or length(btrim(name)) > 0)
+);
+alter table public.family_hub_meals enable row level security;
+revoke all on table public.family_hub_meals from anon, authenticated;
+create index if not exists family_hub_meals_updated_idx on public.family_hub_meals (family_id, updated_at);
+create index if not exists family_hub_meals_photo_idx on public.family_hub_meals (family_id, photo_id) where photo_id is not null;
+
+-- Every recipe and photo action, for one family that the caller has already
+-- proven they belong to. Actions:
+--   since       {since}        recipes changed since then (all when empty), deleted ones included
+--   save        {recipe}       add or replace one recipe
+--   delete      {id}           mark one recipe deleted
+--   photo_put   {id, data}     store one photo (a JPEG data URL)
+--   photos_get  {ids}          up to 12 photos
+--   prune       {}             drop unused photos and long-deleted recipes
+create or replace function public.fh_internal_meals(fam text, op text, args jsonb, device text)
+returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  a      jsonb := coalesce(args, '{}'::jsonb);
+  r      jsonb;
+  ing    jsonb;
+  ings   jsonb := '[]'::jsonb;
+  rid    text;
+  rname  text;
+  src    text;
+  pid    text;
+  pdata  text;
+  since  timestamptz;
+  stamp  timestamptz;
+  n      integer;
+  m      integer;
+begin
+  if fam is null then raise exception 'not on a family list' using errcode = '42501'; end if;
+
+  if op = 'since' then
+    -- Five minutes of overlap: a save that started before the last check but
+    -- finished after it still gets picked up. Re-sending a row is harmless.
+    since := nullif(a->>'since', '')::timestamptz;
+    return jsonb_build_object('now', now(), 'rows', coalesce((
+      select jsonb_agg(case when x.deleted_at is not null
+               then jsonb_build_object('id', x.id, 'deleted', true)
+               else jsonb_build_object('id', x.id, 'name', x.name, 'ingredients', x.ingredients,
+                      'instructions', x.instructions, 'memory', x.memory, 'source', x.source,
+                      'photoId', x.photo_id)
+             end order by x.created_at, x.id)
+        from (select * from public.family_hub_meals t
+               where t.family_id = fam
+                 and (since is null or t.updated_at > since - interval '5 minutes')
+               order by t.created_at, t.id
+               limit 3000) x
+    ), '[]'::jsonb));
+
+  elsif op = 'save' then
+    r := a->'recipe';
+    if r is null or jsonb_typeof(r) <> 'object' then raise exception 'the recipe is missing' using errcode = '22023'; end if;
+    rid := r->>'id';
+    if rid is null or rid !~ '^[A-Za-z0-9_-]{1,40}$' then raise exception 'that recipe id is not valid' using errcode = '22023'; end if;
+    rname := left(btrim(coalesce(r->>'name', '')), 120);
+    if rname = '' then raise exception 'give the recipe a name' using errcode = '22023'; end if;
+    -- Ingredient rows: amount + ingredient, both trimmed; rows without an
+    -- ingredient are dropped; at most 80.
+    if jsonb_typeof(r->'ingredients') = 'array' then
+      for ing in select e.value from jsonb_array_elements(r->'ingredients') e limit 80 loop
+        if jsonb_typeof(ing) = 'object' and btrim(coalesce(ing->>'item', '')) <> '' then
+          ings := ings || jsonb_build_array(jsonb_build_object(
+            'amount', left(btrim(coalesce(ing->>'amount', '')), 60),
+            'item',   left(btrim(ing->>'item'), 200)));
+        end if;
+      end loop;
+    end if;
+    src := btrim(coalesce(r->>'source', ''));
+    if length(src) > 2000 or src !~* '^https?://[^[:space:]]+$' then src := null; end if;
+    pid := nullif(r->>'photoId', '');
+    if pid is not null and not exists (select 1 from public.family_hub_photos p where p.family_id = fam and p.id = pid) then
+      raise exception 'that recipe photo has not been uploaded yet' using errcode = '23503';
+    end if;
+    if not exists (select 1 from public.family_hub_meals t where t.family_id = fam and t.id = rid and t.deleted_at is null)
+       and (select count(*) from public.family_hub_meals t where t.family_id = fam and t.deleted_at is null) >= 2000 then
+      raise exception 'this family already has 2000 recipes, the most it can keep' using errcode = '54000';
+    end if;
+    insert into public.family_hub_meals as t
+      (family_id, id, name, ingredients, instructions, memory, source, photo_id, updated_by)
+    values (fam, rid, rname, ings, left(btrim(coalesce(r->>'instructions', '')), 20000),
+            nullif(left(btrim(coalesce(r->>'memory', '')), 1000), ''), src, pid, left(coalesce(device, ''), 60))
+    on conflict (family_id, id) do update
+      set name = excluded.name, ingredients = excluded.ingredients,
+          instructions = excluded.instructions, memory = excluded.memory,
+          source = excluded.source, photo_id = excluded.photo_id,
+          deleted_at = null, updated_at = now(), updated_by = excluded.updated_by
+    returning t.updated_at into stamp;
+    return jsonb_build_object('updated_at', stamp);
+
+  elsif op = 'delete' then
+    rid := a->>'id';
+    if rid is null or rid !~ '^[A-Za-z0-9_-]{1,40}$' then raise exception 'that recipe id is not valid' using errcode = '22023'; end if;
+    -- Emptied, not removed: the row stays only to tell other devices.
+    update public.family_hub_meals t
+       set deleted_at = now(), updated_at = now(), updated_by = left(coalesce(device, ''), 60),
+           name = '', ingredients = '[]'::jsonb, instructions = '', memory = null, source = null, photo_id = null
+     where t.family_id = fam and t.id = rid and t.deleted_at is null;
+    return jsonb_build_object('deleted', found);
+
+  elsif op = 'photo_put' then
+    pid := a->>'id';
+    pdata := a->>'data';
+    if pid is null or pid !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      raise exception 'that photo id is not valid' using errcode = '22023';
+    end if;
+    if pdata is null or length(pdata) > 700000 or pdata !~ '^data:image/jpeg;base64,[A-Za-z0-9+/=]+$' then
+      raise exception 'the photo must be a JPEG under 500 KB' using errcode = '22023';
+    end if;
+    -- Same id, same photo: a retry after a dropped connection is not an error.
+    if exists (select 1 from public.family_hub_photos p where p.family_id = fam and p.id = pid) then
+      return jsonb_build_object('stored', 'already-there');
+    end if;
+    if (select count(*) from public.family_hub_photos p where p.family_id = fam) >= 3000 then
+      raise exception 'this family already has 3000 recipe photos, the most it can keep' using errcode = '54000';
+    end if;
+    insert into public.family_hub_photos (family_id, id, data) values (fam, pid, pdata)
+      on conflict (family_id, id) do nothing;
+    return jsonb_build_object('stored', 'added');
+
+  elsif op = 'photos_get' then
+    if jsonb_typeof(a->'ids') <> 'array' then raise exception 'ids must be a list' using errcode = '22023'; end if;
+    return jsonb_build_object('photos', coalesce((
+      select jsonb_agg(jsonb_build_object('id', p.id, 'data', p.data))
+        from public.family_hub_photos p
+       where p.family_id = fam
+         and p.id in (select e.value from jsonb_array_elements_text(a->'ids') e limit 12)
+    ), '[]'::jsonb));
+
+  elsif op = 'prune' then
+    -- A photo is kept for 30 days even when no recipe points at it yet: a
+    -- device may have uploaded it and not saved the recipe (offline, closed).
+    delete from public.family_hub_photos p
+     where p.family_id = fam
+       and p.created_at < now() - interval '30 days'
+       and not exists (select 1 from public.family_hub_meals t where t.family_id = fam and t.photo_id = p.id);
+    get diagnostics n = row_count;
+    delete from public.family_hub_meals t
+     where t.family_id = fam and t.deleted_at < now() - interval '180 days';
+    get diagnostics m = row_count;
+    return jsonb_build_object('photos', n, 'recipes', m);
+  end if;
+
+  raise exception 'unknown recipe action' using errcode = '22023';
+end;
+$$;
+
+-- Signed-in members: the family comes from the sign-in, never from the caller.
+create or replace function public.fh_meals(op text, args jsonb default '{}'::jsonb, device text default '')
+returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare fam text;
+begin
+  select m.family_id into fam from public.family_hub_members m where m.user_id = auth.uid();
+  return public.fh_internal_meals(fam, op, args, device);
+end;
+$$;
+
+-- Family-code devices: the code must name a family that exists.
+create or replace function public.family_hub_meals(fid text, op text, args jsonb default '{}'::jsonb, device text default '')
+returns jsonb
+language plpgsql security definer set search_path = '' as $$
+begin
+  if fid is null or length(fid) < 12
+     or not exists (select 1 from public.family_hub_state s where s.family_id = fid) then
+    raise exception 'family id is not valid' using errcode = '42501';
+  end if;
+  return public.fh_internal_meals(fid, op, args, device);
+end;
+$$;
+
+revoke all on function public.fh_internal_meals(text, text, jsonb, text) from public, anon, authenticated;
+revoke all on function public.fh_meals(text, jsonb, text) from public, anon;
+revoke all on function public.family_hub_meals(text, text, jsonb, text) from public;
+grant execute on function public.fh_meals(text, jsonb, text) to authenticated;
+grant execute on function public.family_hub_meals(text, text, jsonb, text) to anon, authenticated;
