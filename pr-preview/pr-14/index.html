@@ -2548,10 +2548,10 @@ function boardFingerprint(board){
 }
 
 /* ===================== Home screen widget summary =====================
-   What the iPhone widgets (Scriptable) read. Built here, on the device, from
+   What the iPhone widgets (Scripting app) read. Built here, on the device, from
    the same state the app draws, and sent with fh_widget_put after a save.
-   See WIDGET_SETUP_SQL for the database side and widgets/family-hub-widget.js
-   for the widget script that reads it.
+   See WIDGET_SETUP_SQL for the database side and widgets/scripting/ (the
+   Scripting app files) for the widget that reads it.
 
    ONLY what a widget shows goes in. Never budget, PINs, notes, photos,
    rewards or points. Housekeeping jobs go in as numbers only (how often,
@@ -2600,7 +2600,8 @@ function widgetSummary(now){
     .slice(0, WIDGET_MAX_TODOS)
     .map(t=>{
       const l = todoList(t.listId);
-      return { title: clip(t.title), list: l ? clip(l.name) : '', emoji: l ? clip(l.emoji || '').slice(0, 8) : '',
+      // id: the widget's check-off circle sends it to family_hub_widget_act.
+      return { id: String(t.id), title: clip(t.title), list: l ? clip(l.name) : '', emoji: l ? clip(l.emoji || '').slice(0, 8) : '',
                c: l ? colorOf(l.color) : LIST_COLOR_FALLBACK, due: t.due || '', flag: !!t.flagged };
     });
 
@@ -9122,7 +9123,7 @@ select cron.schedule('family-hub-seal-day', '30 * * * *', 'select public.fh_seal
 -- And after a day or two, what it has sealed:
 --   select day, entries, sealed_at from family_hub_log_sealed order by day desc;`;
 
-/* Home screen widgets (Scriptable on iPhone). Run once, after the setup SQL.
+/* Home screen widgets (Scripting app on iPhone). Run once, after the setup SQL.
    Kept separate so a mistake here can never stop the main setup going in.
 
    HOW IT FITS TOGETHER
@@ -9275,7 +9276,192 @@ grant execute on function public.fh_widget_key_create() to authenticated;
 grant execute on function public.fh_widget_key_status() to authenticated;
 grant execute on function public.fh_widget_key_revoke() to authenticated;
 grant execute on function public.fh_widget_put(jsonb) to authenticated;
-grant execute on function public.family_hub_widget_get(text) to anon, authenticated;`;
+grant execute on function public.family_hub_widget_get(text) to anon, authenticated;
+
+-- ---------------------------------------------------------------------------
+-- CHECK-OFFS FROM THE WIDGET. Added after the first widget release: run this
+-- whole block again to add them. Everything above is safe to re-run.
+--
+-- A tap on a widget circle calls family_hub_widget_act. It does only the
+-- actions named below, and only to items already on the board: it cannot add,
+-- edit text, delete, or read anything beyond the summary.
+--
+-- It changes the board the same way a phone does, so phone sync merges it:
+--   * the item gets a fresh _u stamp (ms). Merges keep the newest _u, so the
+--     tick beats any older copy a phone is holding;
+--   * points go into a 'widget' tally (points.byDevice.widget) that no phone
+--     ever writes, stamped in meta.counters like a phone's own tally;
+--   * rev goes up, so a phone with unsaved changes is told to merge first
+--     (fh_put_v2's conflict path) instead of overwriting the tick;
+--   * a line goes in the activity feed and the change log, credited to
+--     "Home screen widget".
+-- The widget summary is updated in the same transaction, so the widget
+-- redraws without waiting for a phone to open the app.
+
+-- Rate limit: at most 60 actions per rolling hour per widget code, so a leaked
+-- code can't be used to tick off the whole board.
+alter table public.family_hub_widget_keys add column if not exists act_window_start timestamptz;
+alter table public.family_hub_widget_keys add column if not exists act_count integer not null default 0;
+
+create or replace function public.family_hub_widget_act(widget_key text, act jsonb)
+returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare
+  khash    text;
+  fid      text;
+  wstart   timestamptz;
+  wcount   integer;
+  kind     text;
+  target   text;
+  board    jsonb;
+  tz       text;
+  today    text;
+  nowms    bigint;
+  idx      integer;
+  item     jsonb;
+  title    text;
+  pts      integer;
+  assigned text[];
+  awardee  text;
+  gave     integer := 0;
+  oldpts   numeric;
+  newrev   bigint;
+begin
+  -- 1. Who is asking: the same key check as family_hub_widget_get.
+  if widget_key is null or widget_key !~ '^fhw_[0-9a-f]{64}$' then
+    raise exception 'widget key not recognised' using errcode = '28000';
+  end if;
+  khash := encode(sha256(convert_to(widget_key, 'UTF8')), 'hex');
+  select k.family_id, k.act_window_start, k.act_count into fid, wstart, wcount
+    from public.family_hub_widget_keys k where k.key_hash = khash for update;
+  if fid is null then raise exception 'widget key not recognised' using errcode = '28000'; end if;
+
+  -- 2. What is asked: only listed actions, on a plain item id. Cheap checks
+  --    first, so a bad request costs nothing.
+  kind := act ->> 'do';
+  target := act ->> 'id';
+  if kind is distinct from 'todo.done' then
+    raise exception 'that widget action is not allowed' using errcode = '22023';
+  end if;
+  if target is null or length(target) = 0 or length(target) > 120 then
+    raise exception 'widget action is missing its item' using errcode = '22023';
+  end if;
+
+  -- 3. Rate limit, counted before the board is touched.
+  if wstart is null or wstart < now() - interval '1 hour' then
+    wstart := now(); wcount := 0;
+  end if;
+  if wcount >= 60 then
+    raise exception 'too many widget taps this hour; try again later' using errcode = '54000';
+  end if;
+  update public.family_hub_widget_keys k
+     set act_window_start = wstart, act_count = wcount + 1
+   where k.family_id = fid;
+
+  -- 4. Lock the board row. fh_put_v2 takes the same lock, so a phone's save
+  --    and this tick happen one after the other, never interleaved.
+  select s.payload::jsonb, coalesce(s.tz, 'America/Chicago') into board, tz
+    from public.family_hub_state s where s.family_id = fid for update;
+  if board is null then raise exception 'the family board is empty' using errcode = 'P0002'; end if;
+
+  select (e.ord - 1)::integer into idx
+    from jsonb_array_elements(case when jsonb_typeof(board #> '{todos,items}') = 'array'
+                                   then board #> '{todos,items}' else '[]'::jsonb end) with ordinality as e(v, ord)
+   where e.v ->> 'id' = target;
+  if idx is null then
+    raise exception 'that to-do is no longer on the board' using errcode = 'P0002';
+  end if;
+  item := board #> array['todos', 'items', idx::text];
+  title := left(coalesce(item ->> 'title', ''), 200);
+
+  -- Already done (ticked on a phone meanwhile, or a double tap): change nothing.
+  if item -> 'done' = 'true'::jsonb then
+    return jsonb_build_object('status', 'already');
+  end if;
+
+  -- "Today" in the family's own time zone, the same date a phone would stamp.
+  today := to_char(now() at time zone tz, 'YYYY-MM-DD');
+  -- Same clock as the merge: ms since 1970. Phones align their clocks to the server's.
+  nowms := floor(extract(epoch from clock_timestamp()) * 1000)::bigint;
+
+  -- Points, matching completeTodo() in the app:
+  --   no points                          -> credited to the first assigned person, or nobody;
+  --   points + exactly one assigned      -> that person gets them;
+  --   points + several or nobody assigned -> the app would ask who did it. The
+  --     widget can't ask, so it marks it done without points, and the log says so.
+  -- Only people still on the board count as assigned (the app's personById check).
+  pts := case when jsonb_typeof(item -> 'points') = 'number'
+              then greatest(0, floor((item ->> 'points')::numeric))::integer else 0 end;
+  select coalesce(array_agg(p.pid order by p.ord), '{}') into assigned
+    from jsonb_array_elements_text(case when jsonb_typeof(item -> 'personIds') = 'array'
+                                        then item -> 'personIds' else '[]'::jsonb end) with ordinality as p(pid, ord)
+   where exists (select 1 from jsonb_array_elements(case when jsonb_typeof(board -> 'people') = 'array'
+                                                         then board -> 'people' else '[]'::jsonb end) pp
+                  where pp ->> 'id' = p.pid);
+  if pts = 0 or cardinality(assigned) = 1 then awardee := assigned[1]; else awardee := null; end if;
+
+  item := item || jsonb_build_object('done', true, 'doneAt', today, 'awardedTo', awardee, '_u', nowms);
+  board := jsonb_set(board, array['todos', 'items', idx::text], item);
+
+  -- Points into the widget's own tally. Skipped (and logged) if the board's
+  -- points are in an unexpected shape, rather than reshaping them.
+  if awardee is not null and pts > 0 then
+    if coalesce(jsonb_typeof(board -> 'points'), 'object') = 'object'
+       and coalesce(jsonb_typeof(board #> '{points,byDevice}'), 'object') = 'object' then
+      board := jsonb_set(board, '{points}', coalesce(board -> 'points', '{}'::jsonb));
+      board := jsonb_set(board, '{points,byDevice}', coalesce(board #> '{points,byDevice}', '{}'::jsonb));
+      board := jsonb_set(board, '{points,byDevice,widget}', coalesce(board #> '{points,byDevice,widget}', '{}'::jsonb));
+      oldpts := case when jsonb_typeof(board #> array['points', 'byDevice', 'widget', awardee]) = 'number'
+                     then (board #>> array['points', 'byDevice', 'widget', awardee])::numeric else 0 end;
+      board := jsonb_set(board, array['points', 'byDevice', 'widget', awardee], to_jsonb(oldpts + pts));
+      board := jsonb_set(board, '{meta}', coalesce(board -> 'meta', '{}'::jsonb));
+      board := jsonb_set(board, '{meta,counters}', coalesce(board #> '{meta,counters}', '{}'::jsonb));
+      board := jsonb_set(board, '{meta,counters,points.widget}', to_jsonb(nowms));
+      gave := pts;
+    end if;
+  end if;
+
+  -- Activity feed line, in the shape the app writes (newest first; phones trim it).
+  board := jsonb_set(board, '{activity}',
+    jsonb_build_array(jsonb_build_object(
+      'id', 'w' || nowms::text || '-edit-' || md5(target), 'at', nowms, 'by', '', 'byName', 'Home screen widget',
+      'path', 'todos.items', 'noun', 'to-do', 'op', 'edit', 'name', title, 'n', 1))
+    || case when jsonb_typeof(board -> 'activity') = 'array' then board -> 'activity' else '[]'::jsonb end);
+
+  update public.family_hub_state t
+     set payload = board::text, rev = t.rev + 1, updated_by = 'widget', updated_at = now()
+   where t.family_id = fid
+  returning t.rev into newrev;
+
+  -- The permanent change log (same table phones write to).
+  insert into public.family_hub_log
+    (family_id, entry_key, day, at, by_email, by_name, device, path, op, item_id, item_name, n, detail)
+  values (fid, 'widget-' || nowms::text || '-' || md5(target), today::date, now(), null, 'Home screen widget', 'widget',
+          'todos.items', 'edit', target, title, 1,
+          jsonb_build_object('action', kind, 'points', gave, 'awardedTo', awardee,
+                             'note', case when pts > 0 and gave = 0 then 'done without points: the app would have asked who finished it' end))
+  on conflict (family_id, entry_key) do nothing;
+
+  -- Take the item out of the widget summary now, so the redraw shows it gone.
+  update public.family_hub_widget w
+     set summary = jsonb_set(
+           jsonb_set(w.summary, '{todos}',
+             coalesce((select jsonb_agg(x.v order by x.ord)
+                         from jsonb_array_elements(case when jsonb_typeof(w.summary -> 'todos') = 'array'
+                                                        then w.summary -> 'todos' else '[]'::jsonb end) with ordinality as x(v, ord)
+                        where x.v ->> 'id' is distinct from target), '[]'::jsonb)),
+           '{todoOpen}',
+           to_jsonb(greatest(0, case when jsonb_typeof(w.summary -> 'todoOpen') = 'number'
+                                     then (w.summary ->> 'todoOpen')::integer else 1 end - 1))),
+         updated_at = now()
+   where w.family_id = fid;
+
+  return jsonb_build_object('status', 'done', 'rev', newrev, 'points', gave, 'awardedTo', awardee);
+end;
+$$;
+
+revoke all on function public.family_hub_widget_act(text, jsonb) from public;
+grant execute on function public.family_hub_widget_act(text, jsonb) to anon, authenticated;`;
 
 let cloudFormOpen = false;
 let codeFormOpen = false;
@@ -9495,8 +9681,15 @@ function activityWhen(ms){
    section is opened, so the panel opening costs no extra request.
    The widget code combines the project address, the PUBLIC project key (the
    same one this page ships with) and the widget key, so the widget needs one
-   paste. Only the widget key part is secret, and it can only read the summary. */
-const WIDGET_SCRIPT_PATH = 'widgets/family-hub-widget.js';   // served next to this page
+   paste. Only the widget key part is secret. It can read the summary and tick
+   items off through family_hub_widget_act (60 taps an hour), nothing more.
+   The three Scripting files are served next to this page and copied one at a
+   time (Scripting keeps each script as a folder of files). */
+const WIDGET_FILES = [
+  { name: 'app_intents.tsx', path: 'widgets/scripting/app_intents.tsx', btn: 'widgetCopyIntents' },
+  { name: 'widget.tsx',      path: 'widgets/scripting/widget.tsx',      btn: 'widgetCopyWidget' },
+  { name: 'index.tsx',       path: 'widgets/scripting/index.tsx',       btn: 'widgetCopyIndex' },
+];
 const WIDGET_CODE_PREFIX = 'FHW1-';
 
 function widgetSettingsHtml(){
@@ -9504,33 +9697,35 @@ function widgetSettingsHtml(){
     <details style="margin-top:8px;" id="widgetDetails">
       <summary style="cursor:pointer; font-size:11.5px; color:var(--ink-soft);">📱 Home screen widgets (iPhone)</summary>
       <p style="font-size:12px; color:var(--ink-soft); line-height:1.5; margin:6px 0;">
-        Puts the calendar, to-dos, housekeeping and habits on an iPhone home screen with the free <strong>Scriptable</strong> app.
-        Widgets can only read a short summary: the next two weeks of events, open to-dos, and housekeeping and habit counts.
-        Never the budget, PINs, notes or photos. Tapping a widget opens Family Hub in Safari.
+        Puts Family Hub on an iPhone home screen with the <strong>Scripting</strong> app (iOS 17 or later), and lets you tick to-dos off right from the widget.
+        Widgets read only a short summary (the next two weeks of events, open to-dos, housekeeping and habit counts) and can only tick items off.
+        Never the budget, PINs, notes or photos, and no editing or deleting.
       </p>
       <div id="widgetStatus" style="font-size:12px; margin:4px 0 8px;">Open this section to check.</div>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
         <button class="btn btn-primary" id="widgetMakeKey" type="button" style="font-size:12px;">🔑 Make widget code</button>
-        <button class="btn btn-ghost" id="widgetCopyScript" type="button" style="font-size:12px;" disabled>📋 Copy widget script</button>
         <button class="btn btn-ghost" id="widgetRevoke" type="button" style="font-size:12px; display:none;">Turn widgets off</button>
       </div>
       <div id="widgetCodeBox" hidden style="margin-top:8px;">
-        <p style="font-size:12px; line-height:1.5; margin:0 0 4px;"><strong>Your widget code (shown once).</strong> Paste it into the widget's setup in Scriptable. Anyone with it can read the summary above, so don't post it anywhere.</p>
+        <p style="font-size:12px; line-height:1.5; margin:0 0 4px;"><strong>Your widget code (shown once).</strong> Paste it into the Family Hub script's setup in Scripting. Anyone with it can read the summary above, so don't post it anywhere.</p>
         <!-- Not readonly: Safari on iPhone won't select text in a read-only box. Typing is undone in attachWidgetHandlers. -->
         <textarea id="widgetCode" rows="4" inputmode="none" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Widget code"
           style="width:100%; font-size:11px; font-family:ui-monospace,monospace; word-break:break-all;"></textarea>
         <p style="font-size:11px; color:var(--ink-soft); margin:2px 0 0;">Tap the code to select all of it, or use the copy button.</p>
         <button class="btn btn-ghost" id="widgetCopyCode" type="button" style="font-size:12px; margin-top:4px;">📋 Copy widget code</button>
       </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:8px;">
+        ${WIDGET_FILES.map(f=>`<button class="btn btn-ghost" id="${f.btn}" type="button" style="font-size:12px;" disabled>📋 Copy ${f.name}</button>`).join('')}
+      </div>
       <div id="widgetMsg" style="font-size:12px; margin-top:6px; min-height:15px; color:var(--ink-soft);"></div>
       <details style="margin-top:6px;">
         <summary style="cursor:pointer; font-size:11.5px; color:var(--ink-soft);">How to set it up</summary>
         <ol style="font-size:12px; color:var(--ink-soft); line-height:1.6; margin:6px 0 0; padding-left:18px;">
-          <li>Once per family: run the widget SQL below in the Supabase SQL editor.</li>
-          <li>Tap <strong>Make widget code</strong> and copy it.</li>
-          <li>On each iPhone: install <strong>Scriptable</strong> from the App Store. Tap <strong>Copy widget script</strong>, open Scriptable, tap <strong>+</strong>, paste, and name it <strong>Family Hub</strong>.</li>
-          <li>Tap the script to run it once: paste the widget code and pick a photo for each widget.</li>
-          <li>Long-press the home screen, tap <strong>Edit</strong>, then <strong>Add Widget</strong>, and pick <strong>Scriptable</strong>. Choose the size, add it, long-press it, tap <strong>Edit Widget</strong>, set Script to <strong>Family Hub</strong> and Parameter to <code>todos</code>.</li>
+          <li>Once per family: run the widget SQL below in the Supabase SQL editor (run it again after updates; it's safe to re-run).</li>
+          <li>On each iPhone: install <strong>Scripting</strong> from the App Store and make a new script named <strong>Family Hub</strong>.</li>
+          <li>Give the script three files, <code>app_intents.tsx</code>, <code>widget.tsx</code> and <code>index.tsx</code>: copy each with its button above and paste it over that file's contents (add the files that don't exist yet).</li>
+          <li>Tap <strong>Make widget code</strong> and <strong>Copy widget code</strong>, then run the Family Hub script in Scripting and choose <strong>Paste widget code</strong>. Pick a photo there too if you like.</li>
+          <li>Long-press the home screen, tap <strong>Edit</strong>, then <strong>Add Widget</strong>, and pick <strong>Scripting</strong>. Add it, long-press it, tap <strong>Edit Widget</strong>, choose the <strong>Family Hub</strong> script, and set Parameter to <code>todos</code>.</li>
         </ol>
       </details>
       <details style="margin-top:6px;">
@@ -9557,7 +9752,6 @@ function attachWidgetHandlers(){
   const msgEl = document.getElementById('widgetMsg');
   const makeBtn = document.getElementById('widgetMakeKey');
   const revokeBtn = document.getElementById('widgetRevoke');
-  const scriptBtn = document.getElementById('widgetCopyScript');
   const codeBox = document.getElementById('widgetCodeBox');
   const codeEl = document.getElementById('widgetCode');
   const msg = (text, bad)=>{ msgEl.style.color = bad ? 'var(--danger)' : 'var(--ink-soft)'; msgEl.textContent = text; };
@@ -9565,7 +9759,9 @@ function attachWidgetHandlers(){
   const showRevoke = on => { revokeBtn.style.display = on ? '' : 'none'; };
   const revokeShown = () => revokeBtn.style.display !== 'none';
   const when = iso => iso ? new Date(iso).toLocaleString(undefined, {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'}) : 'never';
-  let scriptText = '';   // fetched ahead of the tap: iPhone Safari only lets a tap copy text that's ready right then
+  // Scripting file texts, fetched ahead of the tap: iPhone Safari only lets a
+  // tap copy text that's ready right then. Keyed by file name.
+  const fileText = {};
   let shownCode = '';    // the code currently in the box; typing in the box is put back to this
 
   /* SELECTING THE CODE ON AN iPHONE
@@ -9613,16 +9809,18 @@ function attachWidgetHandlers(){
     }
   }
 
-  // Fetch status and the script text only when someone opens the section.
+  // Fetch status and the three Scripting files only when someone opens the
+  // section. Each button turns on when its own file has arrived.
   details.addEventListener('toggle', ()=>{
     if(!details.open) return;
     refreshStatus();
-    if(!scriptText){
-      fetch(WIDGET_SCRIPT_PATH, { cache: 'no-store' })
+    WIDGET_FILES.forEach(f=>{
+      if(fileText[f.name]) return;
+      fetch(f.path, { cache: 'no-store' })
         .then(r=>{ if(!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
-        .then(t=>{ scriptText = t; scriptBtn.disabled = false; })
-        .catch(err=>{ console.warn('[widgets] script fetch failed', err); msg('Couldn\'t load the widget script. Check the connection and reopen this section.', true); });
-    }
+        .then(t=>{ fileText[f.name] = t; const b = document.getElementById(f.btn); if(b) b.disabled = false; })
+        .catch(err=>{ console.warn('[widgets] fetching ' + f.name + ' failed', err); msg('Couldn\'t load ' + f.name + '. Check the connection and reopen this section.', true); });
+    });
   });
 
   makeBtn.onclick = async ()=>{
@@ -9662,7 +9860,10 @@ function attachWidgetHandlers(){
     }finally{ revokeBtn.disabled = false; }
   };
 
-  scriptBtn.onclick = ()=>{ if(scriptText) copyNow(scriptText, 'Widget script'); };
+  WIDGET_FILES.forEach(f=>{
+    const b = document.getElementById(f.btn);
+    if(b) b.onclick = ()=>{ if(fileText[f.name]) copyNow(fileText[f.name], f.name); };
+  });
   document.getElementById('widgetCopyCode').onclick = ()=>copyNow(codeEl.value, 'Widget code', codeEl);
   document.getElementById('widgetCopySql').onclick = ()=>copyNow(WIDGET_SETUP_SQL, 'Widget SQL (paste it into the Supabase SQL editor and press Run)');
 }
