@@ -527,7 +527,13 @@
   .meal-slot-label{font-size:11px; font-weight:700; color:var(--ink-soft); display:flex; align-items:center;}
   .meal-cell{background:#fff; border:1px solid var(--line); border-radius:8px; padding:6px; min-height:44px; font-size:12px; cursor:pointer;}
   .meal-cell:empty::before{content:'+'; color:#ccc;}
-  .mp-week{font-size:12px; font-weight:700; color:var(--ink-soft); margin-bottom:8px;}
+  /* Meal plan week navigation: ◀ label ▶ [This week]. The label column takes the
+     leftover width and wraps to two lines, so the row fits a 375px iPhone. */
+  .mp-nav{display:grid; grid-template-columns:auto 1fr auto auto; align-items:center; gap:6px; margin-bottom:10px;}
+  .mp-nav .btn{min-height:44px; min-width:44px; justify-content:center;}
+  .mp-nav .btn:disabled{opacity:.35; cursor:default;}
+  .mp-week{font-size:12px; font-weight:700; color:var(--ink-soft); text-align:center; display:flex; flex-direction:column; line-height:1.3;}
+  .mp-week strong{font-size:14px; color:var(--ink);}
   /* Recipe cards: collapsed to name + photo; tap to open the full recipe. */
   .recipe-card{border:1px solid var(--line); border-radius:10px; margin-bottom:8px; background:#fff;}
   .recipe-card > summary{display:flex; align-items:center; gap:10px; padding:10px 12px; cursor:pointer; list-style:none;}
@@ -6095,26 +6101,88 @@ function renderMeals(){
       ${body}
     </div>`;
 }
-/* The plan always shows THIS week, Sunday to Saturday — the same week shape the
+/* The plan opens on THIS week, Sunday to Saturday — the same week shape the
    Calendar tab's week view uses, and Google Calendar's default. It used to
    follow state.calDate, so browsing the Calendar to another month dragged the
-   meal plan along with it. mealPlanWeekShown lets the once-a-minute check
-   below redraw a screen that's left open across Saturday midnight. */
-let mealPlanWeekShown = '';
-function currentMealWeek(){
+   meal plan along with it.
+
+   PLANNING AHEAD
+   ◀ ▶ step forward through later weeks so meals can be planned ahead. Meals are
+   already saved by date ("2026-12-21|Dinner" in state.meals.plan), so a future
+   week needs no new storage and syncs like any other change: a meal typed into
+   next Monday is just a key with next Monday's date. The Today screen reads the
+   same keys, so it shows the planned dinner when that day arrives.
+   Which week is on screen is kept in memory only (mealWeekOffset); reopening
+   the app always starts on this week. */
+const MEAL_WEEKS_AHEAD_MAX = 12;   // about three months ahead; keeps ▶ from running off forever
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+/* Weeks after the current week that the Plan tab shows: a whole number from 0
+   (this week) to MEAL_WEEKS_AHEAD_MAX. setMealWeekOffset() is the only writer
+   and it clamps, so a past week or a fractional week can't be reached. */
+let mealWeekOffset = 0;
+/* First day ('YYYY-MM-DD') of the CURRENT week when the Plan was last drawn.
+   '' until the Plan tab is first drawn. Used to notice that the calendar week
+   changed while the app stayed open (see renderMealPlan and the minute check). */
+let mealPlanBaseWeek = '';
+function setMealWeekOffset(n){
+  const whole = Number.isFinite(n) ? Math.trunc(n) : 0;
+  mealWeekOffset = Math.min(MEAL_WEEKS_AHEAD_MAX, Math.max(0, whole));
+}
+/** The 7 days, Sunday first, of the week `offset` weeks after the current one. */
+function mealWeek(offset){
   const start = startOfWeek(new Date());
+  // setDate rolls over month and year ends, and keeps local clock time across
+  // daylight-saving changes, so adding days here never lands on the wrong date.
+  start.setDate(start.getDate() + 7 * offset);
   return [...Array(7)].map((_,i)=>{ const d=new Date(start); d.setDate(start.getDate()+i); return d; });
 }
+/* This week. groceryFromMealPlan() and the minute check below use it, so
+   "From this week's meals" on Groceries still means the current week. */
+function currentMealWeek(){ return mealWeek(0); }
+/* ◀ / ▶ / "This week" on the Plan tab. delta is -1, +1, or null for "back to
+   this week". Redraws only when the week actually changes. */
+function shiftMealWeek(delta){
+  const before = mealWeekOffset;
+  setMealWeekOffset(delta === null ? 0 : mealWeekOffset + delta);
+  if(mealWeekOffset !== before) render();
+}
 setInterval(()=>{
-  // One date comparison a minute; redraws only on the Plan tab, only when the week changed.
-  if(activeTab !== 'meals' || mealSubTab !== 'plan' || !mealPlanWeekShown) return;
-  if(fmtDate(currentMealWeek()[0]) !== mealPlanWeekShown) render();
+  // One date comparison a minute; redraws only on the Plan tab, only when the
+  // calendar week changed. renderMealPlan() does the catching up.
+  if(activeTab !== 'meals' || mealSubTab !== 'plan' || !mealPlanBaseWeek) return;
+  if(fmtDate(currentMealWeek()[0]) !== mealPlanBaseWeek) render();
 }, 60000);
 function renderMealPlan(){
-  const days = currentMealWeek();
-  mealPlanWeekShown = fmtDate(days[0]);
+  /* Catch up if the calendar week changed since the last draw (open past
+     Saturday midnight, or back from the background on a later day). The offset
+     is relative to the current week, so without this, a planner looking at
+     "next week" would slide to the week after. Taking the weeks that passed off
+     the offset keeps the same calendar week on screen; on this week (offset 0)
+     the clamp at 0 moves it to the new current week, as before.
+     Math.round absorbs the 1-hour difference a daylight-saving week has. */
+  const base = fmtDate(currentMealWeek()[0]);
+  if(mealPlanBaseWeek && base !== mealPlanBaseWeek){
+    const passed = Math.round((parseDate(base) - parseDate(mealPlanBaseWeek)) / WEEK_MS);
+    setMealWeekOffset(mealWeekOffset - passed);
+  }
+  mealPlanBaseWeek = base;
+
+  const days = mealWeek(mealWeekOffset);
   const shortDate = d=>d.toLocaleDateString(undefined, {month:'short', day:'numeric'});
-  const weekLabel = `<div class="mp-week">This week · ${shortDate(days[0])} – ${shortDate(days[6])}</div>`;
+  const which = mealWeekOffset === 0 ? 'This week'
+              : mealWeekOffset === 1 ? 'Next week'
+              : `In ${mealWeekOffset} weeks`;
+  /* Week navigation. Same pattern as the Calendar and Habits toolbars
+     (◀ label ▶ jump-back), with 44px buttons for iPhone touch targets.
+     Buttons at the ends of the range are disabled rather than hidden so the
+     row doesn't shift under a thumb. Nothing user-typed is in this markup. */
+  const weekLabel = `
+    <div class="mp-nav">
+      <button class="btn btn-ghost" id="mpPrev" type="button" aria-label="Previous week" ${mealWeekOffset === 0 ? 'disabled' : ''}>◀</button>
+      <div class="mp-week" aria-live="polite"><strong>${which}</strong><span>${shortDate(days[0])} – ${shortDate(days[6])}</span></div>
+      <button class="btn btn-ghost" id="mpNext" type="button" aria-label="Next week" ${mealWeekOffset === MEAL_WEEKS_AHEAD_MAX ? 'disabled' : ''}>▶</button>
+      <button class="btn btn-ghost" id="mpThisWeek" type="button" ${mealWeekOffset === 0 ? 'disabled' : ''}>This week</button>
+    </div>`;
   let rows = MEAL_SLOTS.map(slot=>{
     const cells = days.map(d=>{
       const key = fmtDate(d)+'|'+slot;
@@ -9887,6 +9955,11 @@ function attachHandlers(){
   // Meals
   document.querySelectorAll('[data-mealtab]').forEach(b=>b.onclick = ()=>{ mealSubTab=b.dataset.mealtab; render(); });
   document.querySelectorAll('[data-mealslot]').forEach(el=>el.onclick = ()=>mealSlotModal(el.dataset.mealslot));
+  // Meal plan week navigation (renderMealPlan draws these only on the Plan tab).
+  const mpPrev = document.getElementById('mpPrev'), mpNext = document.getElementById('mpNext'), mpThisWeek = document.getElementById('mpThisWeek');
+  if(mpPrev) mpPrev.onclick = ()=>shiftMealWeek(-1);
+  if(mpNext) mpNext.onclick = ()=>shiftMealWeek(1);
+  if(mpThisWeek) mpThisWeek.onclick = ()=>shiftMealWeek(null);
   // Recipes: three ways in (see RECIPES), plus Edit and Remove on each card.
   document.querySelectorAll('[data-recipeadd]').forEach(b=>b.onclick = ()=>{
     if(b.dataset.recipeadd === 'web') recipeWebModal();
