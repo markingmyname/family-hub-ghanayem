@@ -963,7 +963,7 @@ function defaultState(){
     completedOpen: { todos:false, habits:false, grocery:false },
     autoRemoveChecked: false,
     outlook: { clientId: '' },
-    google: { clientId: '640349356853-ljl8ljpfpktegj49f9f4kr1kkb6fngv2.apps.googleusercontent.com', calendarId: 'ac3601938b78b11f2849f0a53d25e7047d4c115a510dd7d02464bc8a72b60a85@group.calendar.google.com', apiKey: '', consented: false },
+    google: { clientId: '640349356853-ljl8ljpfpktegj49f9f4kr1kkb6fngv2.apps.googleusercontent.com', calendarId: FAMILY_CALENDAR_ID, apiKey: '', consented: false },
     calView: 'month',
     calDate: todayStr(),
     calFilter: [],
@@ -1007,6 +1007,137 @@ function gcalEventId(googleId){
      collide on 'g-'. Fall back to a random id: a duplicate is recoverable,
      silently merging two unrelated events into one is not. */
   return clean ? 'g-' + clean : uid();
+}
+
+/* ============================= FAMILY CALENDAR CLEANUP =============================
+   The calendar shows ONE source: the shared "Ghanayem Calendar" in Google, the
+   calendar Katie's and Mark's Google accounts both have access to. Anything else
+   (Outlook pulls, .ics imports, events typed in the app that never reached
+   Google) is not on that calendar, so it is removed.
+
+   USED BY: loadState() (this device's copy), cloudSync.applyRemote() (after two
+   copies merge) and googleSync.pull() (after a refresh). Reads/writes only
+   board.events. Depends on gcalEventId() above for the preferred survivor id.
+
+   Deletions travel to the other devices through the change-tracking graveyard
+   (stampBoard / meta.gone), which records any id that disappears between pushes.
+   That is why the survivor of a duplicate group MUST be chosen the same way on
+   every device: if phone A kept copy X and phone B kept copy Y, each would
+   graveyard the other's survivor and the event would vanish everywhere. The rule
+   below (the id derived from Google's id, else the smallest id) always keeps the
+   same row, whatever subset of the copies a device happens to hold. */
+const FAMILY_CALENDAR_ID = 'ac3601938b78b11f2849f0a53d25e7047d4c115a510dd7d02464bc8a72b60a85@group.calendar.google.com';
+
+/* An event belongs to the family calendar when Google knows it: it carries
+   Google's own event id, or (a series just pushed from here) the id of the
+   Google master event whose instances the next pull adopts. Valid only while
+   googleSync is locked to FAMILY_CALENDAR_ID -- see googleSync._rawCalId(). */
+function isFamilyCalendarEvent(e){
+  return !!(e && (e.googleId || e.seriesGoogleId));
+}
+
+/* Sort key that puts the survivor first. Deterministic on every device. */
+function familyKeepRank(e){
+  const preferred = e.googleId ? gcalEventId(e.googleId) : '';
+  return (preferred && e.id === preferred) ? '' : String(e.id);
+}
+
+/* Folds the removed copies' person assignments into the survivor, so an event
+   Katie assigned on one copy keeps that assignment. An empty list means the
+   whole family, so it only adds people, never turns a person's event into a
+   family one. Fills series links the survivor lacks. Returns true if it changed. */
+function absorbDuplicate(keep, dup){
+  let changed = false;
+  const mine = Array.isArray(keep.personIds) ? keep.personIds : [];
+  const theirs = Array.isArray(dup.personIds) ? dup.personIds : [];
+  const added = theirs.filter(id=>!mine.includes(id));
+  if(added.length){ keep.personIds = mine.concat(added.sort()); changed = true; }
+  ['seriesId','seriesRule','seriesIndex','seriesGoogleId'].forEach(k=>{
+    if(keep[k] === undefined && dup[k] !== undefined){ keep[k] = dup[k]; changed = true; }
+  });
+  return changed;
+}
+
+/* Removes non-family events and duplicate rows from board.events, in place.
+   Order: drop non-family events first (cheap filter, shrinks every later pass),
+   then group once by Google id, then once by (series master, date) for series
+   instances still waiting to be adopted. One pass per grouping, O(n).
+   Returns counts so the caller can decide whether anything needs saving. */
+function cleanFamilyCalendar(board){
+  const result = { foreign:0, duplicates:0 };
+  try{
+    if(!board || !Array.isArray(board.events)) return result;
+    const start = board.events.length;
+
+    // 1. Only events on the family calendar stay.
+    const family = board.events.filter(e=>e && e.id != null && isFamilyCalendarEvent(e));
+    result.foreign = start - family.length;
+
+    // 2. One row per Google event id. Survivor chosen by familyKeepRank().
+    const byGoogle = new Map();
+    for(const e of family){
+      if(!e.googleId) continue;
+      const key = String(e.googleId);
+      if(!byGoogle.has(key)) byGoogle.set(key, []);
+      byGoogle.get(key).push(e);
+    }
+    const drop = new Set();
+    const adoptedSlots = new Map();      // "master|date" -> the adopted instance holding it
+    for(const group of byGoogle.values()){
+      group.sort((a,b)=>{ const ra = familyKeepRank(a), rb = familyKeepRank(b); return ra < rb ? -1 : (ra > rb ? 1 : 0); });
+      const keep = group[0];
+      for(const dup of group.slice(1)){ absorbDuplicate(keep, dup); drop.add(dup); }
+      if(keep.seriesGoogleId) adoptedSlots.set(keep.seriesGoogleId + '|' + keep.date, keep);
+    }
+
+    // 3. Series instances pushed from here but not yet adopted by a pull have
+    //    only seriesGoogleId. If an adopted instance already holds that date,
+    //    the pending row is a second copy of it. Otherwise keep one per date.
+    const pending = new Map();
+    for(const e of family){
+      if(e.googleId || !e.seriesGoogleId) continue;
+      const slot = e.seriesGoogleId + '|' + e.date;
+      const owner = adoptedSlots.get(slot);
+      if(owner){
+        absorbDuplicate(owner, e);
+        drop.add(e);
+        continue;
+      }
+      if(!pending.has(slot)) pending.set(slot, []);
+      pending.get(slot).push(e);
+    }
+    for(const group of pending.values()){
+      group.sort((a,b)=>{ const ra = String(a.id), rb = String(b.id); return ra < rb ? -1 : (ra > rb ? 1 : 0); });
+      for(const dup of group.slice(1)){ absorbDuplicate(group[0], dup); drop.add(dup); }
+    }
+
+    result.duplicates = drop.size;
+    board.events = drop.size ? family.filter(e=>!drop.has(e)) : family;
+
+    if(result.foreign || result.duplicates){
+      console.info('[family-calendar] cleanup removed', result.foreign, 'non-family and', result.duplicates, 'duplicate event(s).');
+    }
+  }catch(err){
+    /* Never let cleanup break startup or sync. board.events is assigned once,
+       at the end, so if anything above throws no event has been removed
+       (a survivor may have picked up a person from its duplicate, nothing more). */
+    console.error('[family-calendar] cleanup failed; no events removed.', err);
+    return { foreign:0, duplicates:0 };
+  }
+
+  /* Report, don't remove: rows with the same title and time but DIFFERENT
+     Google ids are two real events in Google Calendar. Removing the row here
+     would not stick (the next pull re-imports it); it has to be deleted in
+     Google. Logged so it can be found in DevTools without a rerun. */
+  try{
+    const seenContent = new Set();
+    for(const e of board.events){
+      const key = [String(e.title || '').trim().toLowerCase(), e.date, e.time || '', e.endTime || ''].join('|');
+      if(seenContent.has(key)) console.warn('[family-calendar] same event twice in Google Calendar:', e.title, e.date, e.time || 'all day');
+      else seenContent.add(key);
+    }
+  }catch(err){ console.warn('[family-calendar] duplicate report skipped.', err); }
+  return result;
 }
 
 /* Events always STORE time as 24-hour "HH:MM" — that's what <input type="time">,
@@ -1296,7 +1427,10 @@ function migrateState(s){
   }
   if(!s.outlook) s.outlook = { clientId: '' };
   if(!s.google) s.google = { clientId: '' };
-  if(!s.google.calendarId) s.google.calendarId = 'ac3601938b78b11f2849f0a53d25e7047d4c115a510dd7d02464bc8a72b60a85@group.calendar.google.com';
+  /* Locked to the shared family calendar. An older build let this be set to
+     'primary' (whoever was signed in's own calendar) or any other id, which is
+     how personal events got onto the family board. */
+  s.google.calendarId = FAMILY_CALENDAR_ID;
   if(s.google.consented === undefined) s.google.consented = false;
   if(s.google.apiKey === undefined) s.google.apiKey = '';
   (s.people||[]).forEach(p=>{
@@ -1430,6 +1564,11 @@ async function loadState(){
   if(raw){
     try{
       state = migrateState(JSON.parse(raw));
+      /* Drop duplicates and non-family events from this device's copy. The
+         removals reach the other devices on the next push, through the
+         graveyard stampBoard() writes for every id that disappeared. */
+      const cleaned = cleanFamilyCalendar(state);
+      if(cleaned.foreign || cleaned.duplicates) await saveLocalOnly();
       return;
     }catch(e){
       // Data exists but won't parse. DON'T overwrite it — back it up so it's recoverable.
@@ -2683,6 +2822,12 @@ const cloudSync = {
     const keep = {};
     PERSONAL_KEYS.forEach(k=>{ if(state && state[k] !== undefined) keep[k] = state[k]; });
     const merged = migrateState(mergeBoards(migrateState(state || {}), migrateState(remote)));
+    /* Cleaned AFTER the merge and never on `remote` itself: pull() keeps
+       `remote` as the agreed server copy, so the rows removed here show up as
+       a difference, the queued push sends it, and stampBoard() graveyards
+       those ids for every other device. Cleaning `remote` too would hide the
+       difference and the server would keep the duplicates. */
+    cleanFamilyCalendar(merged);
     PERSONAL_KEYS.forEach(k=>{ if(keep[k] !== undefined) merged[k] = keep[k]; });
     if(!merged.calView) merged.calView = 'month';
     if(!merged.calDate) merged.calDate = todayStr();
@@ -4810,11 +4955,17 @@ function eventModal(existing, presetDate){
   const services = connectedCalServices();
   const serviceChecks = services.map(s=>{
     const linked = !!(ev[s.idField] || ev[s.seriesField]);
-    const checked = isEdit ? linked : true; // new events sync out by default; edits reflect current link
+    /* Google is always on and can't be unticked: the calendar shows only the
+       family Google calendar, so an event not saved there would be removed by
+       cleanFamilyCalendar(), and unticking used to drop the link and re-import
+       the event as a second copy on the next pull. */
+    const locked = s.key === 'google';
+    const checked = locked || (isEdit ? linked : true); // new events sync out by default; edits reflect current link
     return `<div class="field" style="display:flex; align-items:center; gap:8px;">
-      <input type="checkbox" id="svc_${s.key}" style="width:18px;height:18px;" ${checked?'checked':''}>
-      <label style="margin:0;">Sync with ${s.label}</label></div>`;
+      <input type="checkbox" id="svc_${s.key}" style="width:18px;height:18px;" ${checked?'checked':''} ${locked?'disabled':''}>
+      <label style="margin:0;">Sync with ${s.label}${locked?' (always on)':''}</label></div>`;
   }).join('');
+  const googleWritable = services.some(s=>s.key === 'google');
 
   /* New events can start a series; existing ones can only be edited in scope.
      Changing a rule after the fact is deliberately not supported — delete the
@@ -4990,34 +5141,57 @@ function eventModal(existing, presetDate){
     return sel ? sel.value : 'one';
   };
 
+  /* Two-way sync rule for every change made in this editor: Google first, the
+     board second. If Google refuses, the board is left alone and the editor
+     stays open, so the app never shows something the family calendar doesn't
+     have (the next pull would undo it anyway). Outlook, when connected, is
+     best-effort and never blocks. */
+  const google = services.find(s=>s.key==='google');
+  const needGoogle = ()=>{
+    toast('Sign in to Google first (Sync panel). Changes are made in the Ghanayem family calendar.', 'error');
+  };
+
   if(isEdit) document.getElementById('evDelete').onclick = async ()=>{
+    if(!google){ needGoogle(); return; }
     const wholeSeries = inSeries && scopeValue()==='all';
-    const errs = [];
-    if(wholeSeries){
-      const members = seriesMembers(ev.seriesId);
-      /* DELIBERATELY DOES NOT DELETE THE SERIES FROM THE CONNECTED CALENDAR.
-         This was the most dangerous call in the app: one tap removed an entire
-         recurring series from the shared household calendar, for every person
-         it is shared with, with no undo. Family Hub drops its own copies and
-         leaves the provider alone. */
-      const linkedSeries = services.filter(s=>ev[s.seriesField] || members.some(m=>m[s.idField])).map(s=>s.label);
-      state.events = state.events.filter(e=>e.seriesId!==ev.seriesId);
-      await saveState(); closeModal(); render();
-      if(linkedSeries.length) toast(`Series removed from Family Hub (${members.length} events). It's still in ${linkedSeries.join(' & ')} and will come back on the next sync — delete it there to remove it for good.`, 'success');
-      else toast(`Series deleted (${members.length} events).`, 'success');
+    const members = wholeSeries ? seriesMembers(ev.seriesId) : [];
+    /* Deleting from the shared calendar removes it for everyone who can see
+       it, so confirm. Google keeps deleted events in its trash. */
+    const what = wholeSeries ? `every "${ev.title}" in this series (${members.length} here)` : `"${ev.title}" on ${ev.date}`;
+    if(!confirm(`Delete ${what} from the Ghanayem family calendar?\n\nIt's removed for everyone. Google Calendar keeps deleted events in its trash for 30 days.`)) return;
+
+    try{
+      if(wholeSeries){
+        if(!ev.seriesGoogleId) throw new Error('This series has no Google link.');
+        await google.api.removeSeries(ev.seriesGoogleId);
+      } else {
+        const gid = await google.api.resolveInstanceId(ev);
+        if(!gid) throw new Error('Google has no event for this date.');
+        await google.api.remove({ ...ev, googleId: gid });
+      }
+    }catch(err){
+      console.error('[calendar] Google delete failed; board unchanged.', err);
+      toast('Couldn\'t delete it from Google Calendar, so nothing was removed. ' + (err && err.message ? err.message : ''), 'error');
       return;
     }
-    /* DELIBERATELY DOES NOT DELETE FROM THE CONNECTED CALENDAR.
-       The household shares ONE Google calendar, so a delete here would remove
-       the event from everybody's calendar, not just this board. Worse, two
-       duplicate rows carry the SAME googleId, so deleting either copy would
-       destroy the one real event behind both. Family Hub removes it from its
-       own board only. See the matching note on the series branch above. */
-    const linked = services.filter(s=>ev[s.idField]).map(s=>s.label);
-    state.events = state.events.filter(e=>e.id!==ev.id);
+
+    /* Outlook copies (only events this app also sent there): best effort. */
+    const outlook = services.find(s=>s.key==='outlook');
+    let outlookFailed = false;
+    if(outlook){
+      try{
+        if(wholeSeries){ if(ev.seriesGraphId) await outlook.api.removeSeries(ev.seriesGraphId); }
+        else if(ev.graphId) await outlook.api.remove(ev);
+      }catch(err){ outlookFailed = true; console.warn('[calendar] Outlook delete failed.', err); }
+    }
+
+    /* Drop every row for what was deleted, including any copy of the same
+       Google event, so nothing reappears before the next pull. */
+    if(wholeSeries) state.events = state.events.filter(e=>e.seriesId!==ev.seriesId && e.seriesGoogleId!==ev.seriesGoogleId);
+    else state.events = state.events.filter(e=>e.id!==ev.id && !(ev.googleId && e.googleId===ev.googleId));
     await saveState(); closeModal(); render();
-    if(linked.length) toast(`Removed from Family Hub. It's still in ${linked.join(' & ')} and will come back on the next sync — delete it there to remove it for good.`, 'success');
-    else toast('Event deleted.', 'success');
+    if(outlookFailed) toast('Deleted from Google Calendar. Outlook delete failed — remove it there.', 'error');
+    else toast(wholeSeries ? `Series deleted from the family calendar (${members.length} events).` : 'Deleted from the family calendar.', 'success');
   };
 
   document.getElementById('evSave').onclick = async ()=>{
@@ -5028,16 +5202,32 @@ function eventModal(existing, presetDate){
     const time = allDay.checked ? '' : document.getElementById('evTime').value;
     const endTime = (allDay.checked || !time) ? '' : document.getElementById('evEndTime').value;
 
+    /* A new event has to land in the family Google calendar, or the cleanup
+       would remove it. Fail before doing anything rather than save a row that
+       disappears. Checked against the services captured when the modal opened,
+       because those are the ones the push loops below use. */
+    if(!googleWritable){ needGoogle(); return; }
+
     /* ---- Edit applied to the whole series ---- */
     if(inSeries && scopeValue()==='all'){
       const members = seriesMembers(ev.seriesId);
-      members.forEach(m=>{ m.title = title; m.personIds = personIds.slice(); m.time = time; m.endTime = endTime; });
+      const next = { ...members[0], title, personIds: personIds.slice(), time, endTime };
+      try{
+        if(!ev.seriesGoogleId) throw new Error('This series has no Google link.');
+        await google.api.updateSeries(ev.seriesGoogleId, next);
+      }catch(err){
+        console.error('[calendar] Google series update failed; board unchanged.', err);
+        toast('Couldn\'t update the series in Google Calendar, so nothing was changed. ' + (err && err.message ? err.message : ''), 'error');
+        return;
+      }
       const errs = [];
       for(const s of services){
+        if(s.key==='google') continue;
         const masterId = ev[s.seriesField];
         if(!masterId) continue;
-        try{ await s.api.updateSeries(masterId, members[0]); }catch(e){ errs.push(s.label); }
+        try{ await s.api.updateSeries(masterId, next); }catch(e){ errs.push(s.label); }
       }
+      members.forEach(m=>{ m.title = title; m.personIds = personIds.slice(); m.time = time; m.endTime = endTime; });
       await saveState(); closeModal(); render();
       if(errs.length) toast('Series updated here, but sync failed for '+errs.join(' & ')+'.', 'error');
       else toast(`Series updated (${members.length} events).`, 'success');
@@ -5062,7 +5252,12 @@ function eventModal(existing, presetDate){
           try{
             const masterId = await s.api.pushSeries(instances[0], rec.freq, dates.length);
             instances.forEach(x=>{ x[s.seriesField] = masterId; if(!x.source) x.source = s.key; });
-          }catch(e){ errs.push(s.label); }
+          }catch(e){ errs.push(s.label); console.error('[calendar] series push failed:', s.label, e); }
+        }
+        /* Not in Google means not on the family calendar: keep nothing. */
+        if(!instances[0].seriesGoogleId){
+          toast('Couldn\'t add the series to the Google family calendar, so nothing was saved. Reconnect Google and try again.', 'error');
+          return;
         }
         state.events.push(...instances);
         await saveState(); closeModal(); render();
@@ -5089,8 +5284,15 @@ function eventModal(existing, presetDate){
     for(const s of services){
       const box = document.getElementById('svc_'+s.key);
       const want = box && box.checked;
-      const hasId = !!data[s.idField];
+      let hasId = !!data[s.idField];
       try{
+        /* A series row not yet adopted by a pull: find its Google instance so
+           this edit updates that occurrence instead of pushing a second event. */
+        if(s.key==='google' && !hasId && data.seriesGoogleId){
+          const gid = await s.api.resolveInstanceId(data);
+          if(!gid) throw new Error('Google has no event for this date.');
+          data.googleId = gid; hasId = true;
+        }
         if(want && !hasId){ data[s.idField] = await s.api.push(data); if(!data.source) data.source = s.key; }
         else if(want && hasId){ await s.api.update(data); }
         else if(!want && hasId){
@@ -5103,9 +5305,28 @@ function eventModal(existing, presetDate){
           data[s.idField] = undefined;
           data[s.seriesField] = undefined;
         }
-      }catch(e){ errs.push(s.label); }
+      }catch(e){ errs.push(s.label); console.error('[calendar] event sync failed:', s.label, e); }
     }
-    if(isEdit){ const idx = state.events.findIndex(e=>e.id===ev.id); state.events[idx]=data; }
+    /* Google refused (new or edit): leave the board as it was and keep the
+       editor open so nothing typed is lost. A new event saved without Google
+       would be removed by the cleanup; an edit saved without Google would be
+       undone by the next pull. */
+    if(!data.googleId || errs.includes(google.label)){
+      toast(isEdit
+        ? 'Couldn\'t update Google Calendar, so nothing was changed. Reconnect Google and try again.'
+        : 'Couldn\'t add the event to the Google family calendar, so nothing was saved. Reconnect Google and try again.', 'error');
+      return;
+    }
+    if(isEdit){
+      /* The row being edited can be removed while the editor is open, when a
+         background sync folds it into its duplicate. Then write onto the
+         survivor (same Google event) under the survivor's id. Before this guard
+         a missing row made the index -1 and the edit was silently lost. */
+      let idx = state.events.findIndex(e=>e.id===ev.id);
+      if(idx < 0 && data.googleId) idx = state.events.findIndex(e=>e.googleId===data.googleId);
+      if(idx >= 0){ data.id = state.events[idx].id; state.events[idx] = data; }
+      else state.events.push(data);
+    }
     else state.events.push(data);
     await saveState(); closeModal(); render();
     if(errs.length) toast('Saved here, but calendar sync failed for '+errs.join(' & ')+'. Reconnect and retry.', 'error');
@@ -7452,7 +7673,11 @@ function parseIcs(text){
   }
   return events.filter(e=>e.date && e.title);
 }
+/* DISABLED for the same reason as outlookSync.pull(): an imported file is not
+   the family calendar. Returns `disabled` so the sync panel can say so. */
 function importIcsText(text, personId){
+  return {disabled:true};
+  // eslint-disable-next-line no-unreachable
   let parsed;
   try{ parsed = parseIcs(text); }
   catch(e){ return {error:true}; }
@@ -7577,7 +7802,15 @@ const outlookSync = {
       start:{dateTime:e.date+'T'+e.time+':00', timeZone:this.tz},
       end:{dateTime:endDate+'T'+endClock+':00', timeZone:this.tz} };
   },
+  /* DISABLED: the calendar shows only the shared Ghanayem Google calendar.
+     Outlook events are not on it, and cleanFamilyCalendar() would remove them
+     right after import anyway. Throws instead of returning zero counts so any
+     caller that still reaches it says why. The import code below is kept,
+     unreachable, so re-enabling is a one-line change. Pushing an event TO
+     Outlook from the event editor still works and adds nothing to the board. */
   async pull(personId){
+    throw new Error('Outlook events are not shown: Family Hub shows only the Ghanayem family calendar.');
+    // eslint-disable-next-line no-unreachable
     const start = new Date(); start.setDate(start.getDate()-30);
     const end = new Date(); end.setDate(end.getDate()+180);
     const path = `/me/calendarView?startDateTime=${start.toISOString()}&endDateTime=${end.toISOString()}&$top=250&$select=id,subject,start,end,isAllDay,seriesMasterId,type&$orderby=start/dateTime`;
@@ -7705,9 +7938,10 @@ const googleSync = {
   hasReadKey(){ return !!this._apiKey(); },
   canRead(){ return this.isConnected() || this.hasReadKey(); },
   canWrite(){ return this.isConnected(); },
-  /* Which Google calendar to read/write. Defaults to the shared family calendar;
-     'primary' means the signed-in account's own calendar. */
-  _rawCalId(){ return (state.google && state.google.calendarId) || 'primary'; },
+  /* Always the shared family calendar. Not read from settings on purpose:
+     isFamilyCalendarEvent() treats any row with a Google id as family, which
+     is only true while every read and write goes to FAMILY_CALENDAR_ID. */
+  _rawCalId(){ return FAMILY_CALENDAR_ID; },
   _calId(){ return encodeURIComponent(this._rawCalId()); },
   isConnected(){ return !!this.accessToken && Date.now() < this.expiresAt; },
 
@@ -7796,7 +8030,14 @@ const googleSync = {
     if(useOAuth) headers.Authorization = 'Bearer '+this.accessToken;
     else url += (url.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(key);
 
-    const res = await fetch(url, { ...opts, headers });
+    /* `allowGone` is ours, not fetch's: strip it before the request. */
+    const { allowGone, ...fetchOpts } = opts;
+    const res = await fetch(url, { ...fetchOpts, headers });
+    /* A delete of an event that is already gone (deleted in Google, or by
+       another device a moment earlier) has done its job. Google answers 410
+       for a deleted event and 404 for an unknown one. Only callers that pass
+       allowGone get this; for everyone else a 404 still means a wrong calendar. */
+    if(allowGone && (res.status===404 || res.status===410)) return null;
     if(res.status===401){ this.accessToken=null; this.expiresAt=0; this._clearSession(); throw new Error('Google session expired — connect again.'); }
     if(res.status===403){
       throw new Error(useOAuth
@@ -7892,6 +8133,10 @@ const googleSync = {
       return seen.has(e.googleId);
     });
     removed = before - state.events.length;
+    /* Folds any copy this pull could not match (a row another device imported
+       under an older build's random id) and drops non-family rows. */
+    const cleaned = cleanFamilyCalendar(state);
+    removed += cleaned.foreign + cleaned.duplicates;
     return {added, updated, removed};
   },
   _toBody(e){
@@ -7916,7 +8161,27 @@ const googleSync = {
   },
   async push(e){ this._requireWrite(); await this.ensureToken(); const r = await this._api('/calendars/'+this._calId()+'/events',{method:'POST', body:JSON.stringify(this._toBody(e))}); return r.id; },
   async update(e){ if(!e.googleId) return; this._requireWrite(); await this.ensureToken(); await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(e.googleId),{method:'PATCH', body:JSON.stringify(this._toBody(e))}); },
-  async remove(e){ if(!e.googleId) return; this._requireWrite(); await this.ensureToken(); await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(e.googleId),{method:'DELETE'}); },
+  /* Deletes the event from the family calendar for everyone. Already-gone
+     counts as success (see allowGone in _api). */
+  async remove(e){ if(!e.googleId) return; this._requireWrite(); await this.ensureToken(); await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(e.googleId),{method:'DELETE', allowGone:true}); },
+
+  /* A series added here is pushed as one master event; its rows only learn
+     their own Google instance id on the next pull. Editing or deleting one of
+     those rows before then used to create a second, separate Google event (a
+     duplicate) or do nothing in Google. This asks Google for the instance on
+     that row's date instead. Queries one day either side because Google
+     returns instances by UTC instant and the row's date is local.
+     Returns the instance id, or null if Google has no instance that day. */
+  async resolveInstanceId(e){
+    if(e.googleId) return e.googleId;
+    if(!e.seriesGoogleId || !e.date) return null;
+    this._requireWrite(); await this.ensureToken();
+    const from = new Date(parseDate(e.date)); from.setDate(from.getDate()-1);
+    const to = new Date(parseDate(e.date)); to.setDate(to.getDate()+2);
+    const data = await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(e.seriesGoogleId)+'/instances?timeMin='+from.toISOString()+'&timeMax='+to.toISOString()+'&maxResults=10');
+    const hit = (data && data.items || []).find(it=>it.status!=='cancelled' && this._parseStart(it).date===e.date);
+    return hit ? hit.id : null;
+  },
 
   /* ---- Series: one master event with an RRULE, not N separate events ---- */
   async pushSeries(first, freq, count){
@@ -7932,12 +8197,21 @@ const googleSync = {
   async updateSeries(masterId, first){
     if(!masterId) return;
     this._requireWrite(); await this.ensureToken();
-    await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(masterId),{method:'PATCH', body:JSON.stringify(this._toBody(first))});
+    /* Keep the master's own first date. `first` is the earliest row on this
+       board, but a series pulled from Google only has rows from 30 days back,
+       so its date can be later than the real start. Patching with it moved the
+       series' start forward and erased every earlier occurrence in Google.
+       One extra read (the master) to avoid that. */
+    const path = '/calendars/'+this._calId()+'/events/'+encodeURIComponent(masterId);
+    const master = await this._api(path);
+    const startDate = (master && this._parseStart(master).date) || first.date;
+    await this._api(path,{method:'PATCH', body:JSON.stringify(this._toBody({...first, date:startDate}))});
   },
+  /* Deletes the master event, which removes every occurrence for everyone. */
   async removeSeries(masterId){
     if(!masterId) return;
     this._requireWrite(); await this.ensureToken();
-    await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(masterId),{method:'DELETE'});
+    await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(masterId),{method:'DELETE', allowGone:true});
   }
 };
 
@@ -7984,7 +8258,6 @@ async function runCalendarSync(btn){
     }
     return googleSync.pull(googleSyncPersonId());
   }});
-  if(outlookSync.isConnected()) jobs.push({label:'Outlook', run:()=>outlookSync.pull(googleSyncPersonId())});
   if(!jobs.length){ syncModal(); return; }
 
   const original = btn ? btn.innerHTML : '';
@@ -9243,7 +9516,10 @@ function widgetSettingsHtml(){
       </div>
       <div id="widgetCodeBox" hidden style="margin-top:8px;">
         <p style="font-size:12px; line-height:1.5; margin:0 0 4px;"><strong>Your widget code (shown once).</strong> Paste it into the widget's setup in Scriptable. Anyone with it can read the summary above, so don't post it anywhere.</p>
-        <textarea id="widgetCode" readonly rows="3" style="width:100%; font-size:11px; font-family:ui-monospace,monospace;"></textarea>
+        <!-- Not readonly: Safari on iPhone won't select text in a read-only box. Typing is undone in attachWidgetHandlers. -->
+        <textarea id="widgetCode" rows="4" inputmode="none" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Widget code"
+          style="width:100%; font-size:11px; font-family:ui-monospace,monospace; word-break:break-all;"></textarea>
+        <p style="font-size:11px; color:var(--ink-soft); margin:2px 0 0;">Tap the code to select all of it, or use the copy button.</p>
         <button class="btn btn-ghost" id="widgetCopyCode" type="button" style="font-size:12px; margin-top:4px;">📋 Copy widget code</button>
       </div>
       <div id="widgetMsg" style="font-size:12px; margin-top:6px; min-height:15px; color:var(--ink-soft);"></div>
@@ -9290,6 +9566,19 @@ function attachWidgetHandlers(){
   const revokeShown = () => revokeBtn.style.display !== 'none';
   const when = iso => iso ? new Date(iso).toLocaleString(undefined, {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'}) : 'never';
   let scriptText = '';   // fetched ahead of the tap: iPhone Safari only lets a tap copy text that's ready right then
+  let shownCode = '';    // the code currently in the box; typing in the box is put back to this
+
+  /* SELECTING THE CODE ON AN iPHONE
+     The code is base64url, so it contains '-' and '_'. Safari treats those as
+     word breaks, so a long-press grabbed only a chunk. A tap now selects the
+     whole code. setSelectionRange is used because select() does nothing in
+     iPhone Safari; it runs a moment after the tap because Safari places the
+     cursor where the finger landed after the click event. */
+  const selectWholeCode = ()=>{ setTimeout(()=>{ try{ codeEl.setSelectionRange(0, codeEl.value.length); }catch(_){} }, 0); };
+  codeEl.addEventListener('click', selectWholeCode);
+  codeEl.addEventListener('focus', selectWholeCode);
+  // The box isn't read-only (see the markup), so undo any typing or cutting.
+  codeEl.addEventListener('input', ()=>{ if(codeEl.value !== shownCode){ codeEl.value = shownCode; selectWholeCode(); } });
 
   /* Copy inside the tap itself. Falls back to selecting the text so the
      person can copy it by hand if the browser refuses. */
@@ -9297,7 +9586,7 @@ function attachWidgetHandlers(){
     try{ await navigator.clipboard.writeText(text); msg(label + ' copied.'); }
     catch(err){
       console.warn('[widgets] clipboard refused', err);
-      if(selectEl){ selectEl.focus(); selectEl.select(); }
+      if(selectEl){ selectEl.focus(); try{ selectEl.setSelectionRange(0, selectEl.value.length); }catch(_){ selectEl.select(); } }
       msg('Your browser blocked copying. Select the text and copy it by hand.', true);
     }
   };
@@ -9343,7 +9632,8 @@ function attachWidgetHandlers(){
     try{
       const widgetKey = await cloudSync._rpc('fh_widget_key_create', {});
       if(typeof widgetKey !== 'string' || !/^fhw_[0-9a-f]{64}$/.test(widgetKey)) throw new Error('The database sent back an unexpected widget key.');
-      codeEl.value = widgetCodeFor(widgetKey);
+      shownCode = widgetCodeFor(widgetKey);
+      codeEl.value = shownCode;
       codeBox.hidden = false;
       // Send a summary now so the widget has something to show on its first run.
       widgetFeed.reset();
@@ -9363,7 +9653,7 @@ function attachWidgetHandlers(){
     try{
       await cloudSync._rpc('fh_widget_key_revoke', {});
       widgetFeed.reset();
-      codeBox.hidden = true; codeEl.value = '';
+      codeBox.hidden = true; shownCode = ''; codeEl.value = '';
       msg('Widgets turned off.');
       await refreshStatus();
     }catch(err){
@@ -10037,7 +10327,7 @@ function syncModal(){
      </details>`).join('');
   openModal(`
     <h3>🔄 Calendar sync</h3>
-    <p style="font-size:13px; color:var(--ink-soft); margin-top:-6px;">Google, Outlook, Yahoo, and Cozi all speak the <strong>.ics</strong> calendar format — that's the bridge Family Hub uses.</p>
+    <p style="font-size:13px; color:var(--ink-soft); margin-top:-6px;">The calendar shows only the shared <strong>Ghanayem family calendar</strong> from Google. Export below still works for copying it into another app.</p>
 
     <h4 style="margin:14px 0 6px; font-size:14px;">1. Import a calendar file</h4>
     <div class="field"><label>Where synced and imported events land</label><select id="syncPerson">${assignTargetOptionsHtml(state.syncAssignTo)}</select>
@@ -10059,7 +10349,9 @@ function syncModal(){
         </p>
       </div>` : ''}
     </div>
-    <div class="field"><label>Choose an .ics file (exported from any calendar app)</label><input type="file" accept=".ics,text/calendar" id="syncFile"></div>
+    <p style="font-size:12.5px; color:var(--ink-soft); line-height:1.5; margin:0 0 8px;">
+      File import is off. The calendar shows only the shared <strong>Ghanayem family calendar</strong> in Google — add events there, or here while signed in to Google.
+    </p>
     <div id="syncResult" style="font-size:13px; min-height:18px; color:var(--good); font-weight:600;"></div>
     ${importedCount() ? `<button class="btn btn-ghost" id="clearImported" style="font-size:12px; padding:6px 10px;">Remove ${importedCount()} imported event${importedCount()===1?'':'s'}</button>` : ''}
 
@@ -10075,14 +10367,14 @@ function syncModal(){
 
     <hr style="margin:16px 0; border:none; border-top:1px solid var(--line);">
     <h4 style="margin:0 0 4px; font-size:14px;">⚡ Live sign-in sync (automatic, no files)</h4>
-    <p style="font-size:12px; color:var(--ink-soft); margin:0 0 10px;">Sign in and your events fill the calendar right away. Events are assigned to the person picked above.</p>
+    <p style="font-size:12px; color:var(--ink-soft); margin:0 0 10px;">Sign in to Google and the family calendar fills in right away. Events are assigned to the person picked above.</p>
     <div style="font-weight:700; font-size:13px; margin:6px 0 2px;">Google Calendar</div>
     <div id="googleBlock"></div>
     <div style="font-weight:700; font-size:13px; margin:14px 0 2px;">Outlook / Microsoft 365</div>
     <div id="outlookBlock"></div>
 
     <p style="font-size:12px; color:var(--ink-soft); line-height:1.5; margin-top:12px;">
-      <strong>Yahoo and Cozi</strong> can't do live sign-in from a browser app — Yahoo is CalDAV-only (needs a proxy) and Cozi has no developer API at all. Use file import above for those.
+      <strong>Yahoo and Cozi</strong> can't do live sign-in from a browser app — Yahoo is CalDAV-only (needs a proxy) and Cozi has no developer API at all. They are not shown here.
     </p>
 
     <div class="modal-actions"><button class="btn btn-ghost" id="syncClose">Close</button></div>
@@ -10090,7 +10382,10 @@ function syncModal(){
   renderGoogleBlock();
   renderOutlookBlock();
   document.getElementById('syncClose').onclick = ()=>{ closeModal(); render(); };
-  document.getElementById('syncFile').onchange = (e)=>{
+  /* The file picker was removed with file import (see importIcsText), so guard
+     the lookup; without the guard this line threw and broke the whole panel. */
+  const syncFileEl = document.getElementById('syncFile');
+  if(syncFileEl) syncFileEl.onchange = (e)=>{
     const file = e.target.files[0];
     if(!file) return;
     if(file.size > 8_000_000){ document.getElementById('syncResult').style.color='var(--danger)'; document.getElementById('syncResult').textContent='That file is too large to import (over 8 MB).'; return; }
@@ -10100,6 +10395,7 @@ function syncModal(){
       const personId = document.getElementById('syncPerson').value;
       const res = importIcsText(ev.target.result, personId);
       const out = document.getElementById('syncResult');
+      if(res.disabled){ out.style.color='var(--danger)'; out.textContent='File import is off — the calendar shows only the Ghanayem family calendar. Add the events in Google Calendar instead.'; return; }
       if(res.error){ out.style.color='var(--danger)'; out.textContent='Could not read that file — make sure it\'s an .ics calendar file.'; return; }
       if(res.total===0){ out.style.color='var(--danger)'; out.textContent='No events found in that file.'; return; }
       out.style.color='var(--good)';
@@ -10166,8 +10462,7 @@ function renderOutlookBlock(){
     </p>
     <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
       ${connected
-        ? `<button class="btn btn-primary" id="outlookPull">⬇️ Pull from Outlook</button>
-           <button class="btn btn-ghost" id="outlookDisconnect">Disconnect</button>`
+        ? `<button class="btn btn-ghost" id="outlookDisconnect">Disconnect</button>`
         : `<button class="btn btn-primary" id="outlookConnect">Connect Outlook</button>`}
       <button class="btn btn-ghost" id="outlookForget" style="font-size:12px;">Change Client ID</button>
     </div>
@@ -10180,26 +10475,10 @@ function renderOutlookBlock(){
     setStatus('Opening Microsoft sign-in…');
     try{
       await outlookSync.connect();
-      const personId = googleSyncPersonId();
-      setStatus('Connected — pulling your events…');
-      const res = await outlookSync.pull(personId);
-      await saveState();
       renderOutlookBlock();
-      setStatus(`Connected. Pulled ${res.added} event${res.added===1?'':'s'} in. ✅`, true);
-      render();
+      setStatus('Connected. New events can be sent to Outlook; Outlook events are not shown here. ✅', true);
     }
     catch(err){ setStatus(friendlyOutlookError(err), false); }
-  };
-  const pullBtn = document.getElementById('outlookPull');
-  if(pullBtn) pullBtn.onclick = async ()=>{
-    const personId = document.getElementById('syncPerson').value;
-    setStatus('Pulling events…');
-    try{
-      const res = await outlookSync.pull(personId);
-      await saveState();
-      setStatus(`Pulled ${res.added} new, updated ${res.updated}. ✅`, true);
-      renderOutlookBlock();
-    }catch(err){ setStatus(friendlyOutlookError(err), false); }
   };
   const disc = document.getElementById('outlookDisconnect');
   if(disc) disc.onclick = async ()=>{ await outlookSync.disconnect(); renderOutlookBlock(); };
@@ -10223,8 +10502,6 @@ function renderGoogleBlock(){
   const connected = googleSync.isConnected();
   const readOnly = !connected && googleSync.hasReadKey();
 
-  const calId = (state.google && state.google.calendarId) || 'primary';
-  const calLabel = calId === 'primary' ? 'Your own Google calendar' : 'Shared family calendar';
 
   let statusLabel, statusNote;
   if(connected){ statusLabel = '🟢 Connected (two-way)'; statusNote = 'Events sync both directions.'; }
@@ -10236,15 +10513,8 @@ function renderGoogleBlock(){
       Status: <strong>${statusLabel}</strong>${googleCount()?` · ${googleCount()} Google event${googleCount()===1?'':'s'} pulled in`:''}${googleAutoTimer ? ' · 🔁 live sync every 5 min' : ''}
     </p>
     ${statusNote?`<p style="font-size:11.5px; color:var(--ink-soft); margin:-4px 0 8px;">${statusNote}</p>`:''}
-    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 6px;">
-      Syncing with: <strong>${escapeHtml(calLabel)}</strong>
-    </p>
-    <div class="add-row" style="margin:0 0 8px;">
-      <input id="googleCalId" value="${escapeHtml(calId)}" placeholder="primary — or a shared calendar ID">
-      <button class="btn btn-ghost" id="saveGoogleCal">Set calendar</button>
-    </div>
-    <p style="font-size:11.5px; color:var(--ink-soft); margin:-4px 0 12px;">
-      Use <code>primary</code> for your own calendar, or paste a shared calendar's ID (Google Calendar → calendar settings → <em>Integrate calendar</em> → <strong>Calendar ID</strong>).
+    <p style="font-size:12.5px; color:var(--ink-soft); margin:0 0 12px;">
+      Syncing with: <strong>Ghanayem family calendar</strong> (fixed — sign in with a Google account that has access to it)
     </p>
 
     <div style="border:1px solid var(--line, rgba(0,0,0,0.12)); border-radius:10px; padding:10px 12px; margin:0 0 12px;">
@@ -10338,14 +10608,6 @@ function renderGoogleBlock(){
     state.google.clientId = v; saveState(); renderGoogleBlock();
   };
 
-  const saveCal = document.getElementById('saveGoogleCal');
-  if(saveCal) saveCal.onclick = ()=>{
-    const v = document.getElementById('googleCalId').value.trim();
-    state.google.calendarId = v || 'primary';
-    saveState();
-    renderGoogleBlock();
-    setStatus('Calendar set. Hit Refresh to pull its events in.', true);
-  };
 
   const connectBtn = document.getElementById('googleConnect');
   if(connectBtn) connectBtn.onclick = async ()=>{
