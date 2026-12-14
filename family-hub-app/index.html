@@ -571,6 +571,8 @@
   .todo-app{display:grid; grid-template-columns:230px 1fr; gap:18px; align-items:start;}
   .todo-sidebar{border-right:1px solid var(--line); padding-right:14px; min-width:0;}
   .todo-side-label{font-size:11px; font-weight:700; text-transform:uppercase; color:var(--ink-soft); margin:12px 0 6px 4px;}
+  /* Shown under "My lists" when the family has no lists (also on iPhone, where the label itself is hidden). */
+  .todo-side-empty{font-size:12px; color:var(--ink-soft); padding:4px 4px 2px; flex-basis:100%;}
   .todo-side-item{
     display:flex; align-items:center; gap:10px; padding:7px 10px; border-radius:9px;
     cursor:pointer; font-size:14px; font-weight:600; margin-bottom:2px; min-width:0;
@@ -585,6 +587,11 @@
   .todo-side-count{font-family:'JetBrains Mono'; font-size:12px; color:var(--ink-soft);}
   .todo-pane{min-width:0;}
   .todo-pane-title{font-family:'Baloo 2'; font-size:30px; font-weight:800; line-height:1.1; margin:0;}
+  /* List title with its "Edit list" button on the right. The title wraps on a
+     long name; the button keeps its size and a 44px iPhone touch target. */
+  .todo-pane-head{display:flex; align-items:center; justify-content:space-between; gap:10px;}
+  .todo-pane-head .todo-pane-title{min-width:0; overflow-wrap:anywhere;}
+  .todo-pane-head .btn{min-height:44px; white-space:nowrap; flex-shrink:0;}
   .todo-pane-sub{font-size:13px; color:var(--ink-soft); margin:2px 0 14px;}
   .todo-toolbar{display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:12px;}
   .todo-toolbar .spacer{margin-left:auto;}
@@ -943,11 +950,9 @@ function defaultState(){
     housekeeping: defaultHousekeeping(),
     habits: { items: [], log: {} },
     todos: {
-      lists: [
-        {id:'l1', name:'Home',    color:'#3B6FE0', emoji:'🏡'},
-        {id:'l2', name:'School',  color:'#E07C1D', emoji:'🎒'},
-        {id:'l3', name:'Errands', color:'#3FA34D', emoji:'🛒'}
-      ],
+      // No starter lists: the family makes its own with "+ New list".
+      // To-dos with no list show under "Unsorted" in the All / Today views.
+      lists: [],
       sections: [],
       items: []
     },
@@ -1313,11 +1318,21 @@ function migrateState(s){
   if(!Array.isArray(s.todos.lists)) s.todos.lists = [];
   if(!Array.isArray(s.todos.sections)) s.todos.sections = [];
   if(!Array.isArray(s.todos.items)) s.todos.items = [];
-  if(!s.todos.lists.length) s.todos.lists = [
-    {id:'l1', name:'Home', color:'#3B6FE0', emoji:'🏡'},
-    {id:'l2', name:'School', color:'#E07C1D', emoji:'🎒'},
-    {id:'l3', name:'Errands', color:'#3FA34D', emoji:'🛒'}
-  ];
+  /* Retire the old starter lists (Home, School, Errands). This used to put them
+     back whenever a family had no lists, so they couldn't be removed for good.
+     Now each one is dropped only while it is untouched: its original id AND
+     original name, and no to-do (open or finished) or section points at it.
+     A starter list the family renamed or used stays, and can be deleted from
+     "Edit list". Runs on every load and is a no-op once they're gone; new lists
+     get uid() ids, and the Reminders import makes 7-character 'l…' ids, so
+     neither can collide with l1/l2/l3. */
+  const RETIRED_STARTER_LISTS = { l1:'Home', l2:'School', l3:'Errands' };
+  s.todos.lists = s.todos.lists.filter(l=>{
+    if(!l || RETIRED_STARTER_LISTS[l.id] !== l.name) return true;
+    const used = s.todos.items.some(t=>t && t.listId === l.id) ||
+                 s.todos.sections.some(sec=>sec && sec.listId === l.id);
+    return used;
+  });
   s.todos.items.forEach((t,i)=>{
     if(!Array.isArray(t.personIds)) t.personIds = [];
     if(typeof t.priority !== 'number') t.priority = 0;
@@ -4036,7 +4051,10 @@ function toast(msg, type){
   if(!el){
     el = document.createElement('div');
     el.id = 'toast';
-    el.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:1500;padding:10px 16px;border-radius:10px;font-size:13px;font-weight:600;box-shadow:var(--shadow);max-width:90%;text-align:center;';
+    /* pointer-events:none: the toast is text only, and after it fades it stays
+       in the page at opacity 0. Without this it kept swallowing taps on
+       whatever sat under it, which on an iPhone is a form's Cancel / Save row. */
+    el.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:1500;padding:10px 16px;border-radius:10px;font-size:13px;font-weight:600;box-shadow:var(--shadow);max-width:90%;text-align:center;pointer-events:none;';
     document.body.appendChild(el);
   }
   const colors = { error:['#fdecea','#b71c1c'], success:['#e7f6e9','#1b5e20'], info:['#2E3A46','#fff'] };
@@ -5199,6 +5217,11 @@ const TODO_SORTS = [
 const TODO_PRIORITY = ['', '!', '!!', '!!!'];
 
 function todoList(id){ return state.todos.lists.find(l=>l.id===id); }
+/* A list colour is only ever drawn as a plain #rrggbb value. Anything else in
+   the synced board (a typo, or text meant to break out of the style attribute)
+   is drawn as neutral grey instead. */
+const LIST_COLOR_FALLBACK = '#8A8F98';
+function safeListColor(c){ return /^#[0-9a-f]{6}$/i.test(String(c||'')) ? c : LIST_COLOR_FALLBACK; }
 function todoView(){ return state.todoView || (state.todoView = {listId:'all', sort:'manual', showCompleted:false}); }
 function todoPeople(t){ return (t.personIds||[]).map(personById).filter(Boolean); }
 function todoWhoLabel(t){
@@ -5279,6 +5302,10 @@ function todoRowHtml(t, isSub){
 
 function renderTodos(){
   const view = todoView();
+  /* A view left on a list that no longer exists (deleted here or on another
+     device, or a retired starter list) falls back to All instead of drawing an
+     empty, untitled list. Checked at draw time so every path is covered. */
+  if(!['all','today','scheduled','flagged'].includes(view.listId) && !todoList(view.listId)) view.listId = 'all';
   const all = state.todos.items;
   const counts = id => all.filter(t=>!t.done && !t.parentId && todoMatchesView(t, id)).length;
   const smart = [
@@ -5287,16 +5314,21 @@ function renderTodos(){
     {id:'scheduled', label:'Scheduled', icon:'🗓️', color:'#E2413F'},
     {id:'flagged', label:'Flagged', icon:'🚩', color:'#E07C1D'}
   ];
+  /* icon and color come from the synced board, which anyone holding the family
+     code can write, so both are made safe here before reaching the page:
+     the icon is escaped and the colour must be a plain #rrggbb value. */
   const sideItem = (id, icon, color, name, count)=>`
-    <div class="todo-side-item ${view.listId===id?'active':''}" data-todoview="${id}">
-      <span class="todo-side-icon" style="background:${color};">${icon}</span>
+    <div class="todo-side-item ${view.listId===id?'active':''}" data-todoview="${escapeHtml(id)}">
+      <span class="todo-side-icon" style="background:${safeListColor(color)};">${escapeHtml(icon)}</span>
       <span class="todo-side-name">${escapeHtml(name)}</span>
       <span class="todo-side-count">${count}</span>
     </div>`;
   const sidebar = `
     ${smart.map(v=>sideItem(v.id, v.icon, v.color, v.label, counts(v.id))).join('')}
     <div class="todo-side-label">My lists</div>
-    ${state.todos.lists.map(l=>sideItem(l.id, l.emoji||'☰', l.color, l.name, counts(l.id))).join('')}`;
+    ${state.todos.lists.length
+      ? state.todos.lists.map(l=>sideItem(l.id, l.emoji||'☰', l.color, l.name, counts(l.id))).join('')
+      : `<div class="todo-side-empty">No lists yet. Tap “+ New list” to make one.</div>`}`;
 
   const isSmart = ['all','today','scheduled','flagged'].includes(view.listId);
   const activeList = isSmart ? null : todoList(view.listId);
@@ -5335,7 +5367,7 @@ function renderTodos(){
 
   const addTarget = isSmart ? (state.todos.lists[0]?.id || '') : view.listId;
   const title = activeList ? `${activeList.emoji||''} ${activeList.name}` : (smart.find(v=>v.id===view.listId)||{}).label;
-  const titleColor = activeList ? activeList.color : 'var(--board)';
+  const titleColor = activeList ? safeListColor(activeList.color) : 'var(--board)';
   const openCount = counts(view.listId);
 
   /* Completed items are scoped to the same view, so switching lists doesn't show
@@ -5362,7 +5394,10 @@ function renderTodos(){
       <div class="todo-app">
         <aside class="todo-sidebar">${sidebar}</aside>
         <div class="todo-pane">
-          <h3 class="todo-pane-title" style="color:${titleColor};">${escapeHtml(title||'To-Dos')}</h3>
+          <div class="todo-pane-head">
+            <h3 class="todo-pane-title" style="color:${titleColor};">${escapeHtml(title||'To-Dos')}</h3>
+            ${activeList?`<button class="btn btn-ghost" id="editTodoListBtn" type="button">Edit list</button>`:''}
+          </div>
           <div class="todo-pane-sub">${openCount} open${activeList?'':' · across all lists'}</div>
           <div class="todo-toolbar">
             <label style="margin:0; font-size:12px;">Sort</label>
@@ -5425,6 +5460,11 @@ function todoModal(existing, presetListId, parentId){
     priority:0, flagged:false, personIds:[], points:0, parentId: parentId || null, attachments:[]
   };
   let atts = (t.attachments || []).slice();
+  /* Which list the picker starts on. A real list wins. Otherwise an existing
+     to-do shows "No list" (that's where it is), and a new one opened from a
+     smart view (preset 'all', 'today'…) starts on the first list, as before
+     "No list" existed. '' means no list. */
+  const listPick = todoList(t.listId) ? t.listId : (isEdit ? '' : (state.todos.lists[0]?.id || ''));
   const sectionOptions = listId => {
     const secs = state.todos.sections.filter(s=>s.listId===listId);
     return `<option value="">No section</option>` +
@@ -5438,8 +5478,8 @@ function todoModal(existing, presetListId, parentId){
       <input type="file" id="tdFiles" accept="image/*,.pdf,.txt,.csv,.doc,.docx" multiple style="font-size:12px;">
       <div class="att-editor" id="tdAttWrap"></div>
     </div>
-    <div class="field"><label>List</label><select id="tdList">${state.todos.lists.map(l=>`<option value="${l.id}" ${l.id===t.listId?'selected':''}>${escapeHtml((l.emoji||'')+' '+l.name)}</option>`).join('')}</select></div>
-    <div class="field"><label>Section</label><select id="tdSection">${sectionOptions(t.listId)}</select></div>
+    <div class="field"><label>List</label><select id="tdList"><option value="" ${listPick===''?'selected':''}>No list</option>${state.todos.lists.map(l=>`<option value="${escapeHtml(l.id)}" ${l.id===listPick?'selected':''}>${escapeHtml((l.emoji||'')+' '+l.name)}</option>`).join('')}</select></div>
+    <div class="field"><label>Section</label><select id="tdSection">${sectionOptions(listPick)}</select></div>
     <div class="field"><label>Due date (optional)</label><input type="date" id="tdDue" value="${t.due||''}"></div>
     <div class="field"><label>Priority</label>
       <select id="tdPriority">
@@ -5590,32 +5630,83 @@ function completeTodo(t){
   document.querySelectorAll('[data-todowho]').forEach(b=>b.onclick = ()=>{ closeModal(); finish(b.dataset.todowho); });
   document.getElementById('tdWhoSkip').onclick = ()=>{ closeModal(); finish(null); };
 }
-function todoListModal(){
+/* ---- Custom to-do lists: create, rename, recolour, delete ----
+   One form does both jobs. todoListModal() makes a new list;
+   todoListModal(list) edits that list and adds a Delete button.
+   Lists live in state.todos.lists ({id, name, color, emoji}) and sync with the
+   rest of the board through saveState(); the daily change log records list
+   changes under "to-do list" (see the todos.lists entry in the log paths).
+
+   DEPENDS ON: the Reminders Shortcut import (fh_add_item SQL in
+   CLOUD_SETUP_SQL) finds a list by its name, case-insensitive, and creates one
+   if none matches. That is why two lists can't share a name here: the import
+   would only ever find the first. Renaming a list changes which Reminders list
+   name lands in it. */
+const LIST_NAME_MAX = 40;    // fits the sidebar on an iPhone without clipping
+const LIST_EMOJI_MAX = 8;    // UTF-16 units: room for one emoji, including flags and skin tones
+function todoListModal(existing){
+  const isEdit = !!existing;
+  // Start on the list's own colour when editing. A colour from outside the
+  // palette (the Reminders import uses grey) stays as is unless a swatch is tapped.
+  let color = isEdit ? safeListColor(existing.color) : PALETTE[0].hex;
+  const swatches = PALETTE.map(c=>`<div class="swatch ${c.hex.toLowerCase()===color.toLowerCase()?'selected':''}" style="background:${c.hex};" data-tlcolor="${c.hex}" title="${escapeHtml(c.name)}"></div>`).join('');
   openModal(`
-    <h3>New list</h3>
-    <div class="field"><label>Name</label><input id="tlName" placeholder="Groceries"></div>
-    <div class="field"><label>Emoji (optional)</label><input id="tlEmoji" maxlength="2" placeholder="🛒"></div>
+    <h3>${isEdit ? 'Edit list' : 'New list'}</h3>
+    <div class="field"><label>Name</label><input id="tlName" maxlength="${LIST_NAME_MAX}" value="${isEdit ? escapeHtml(existing.name) : ''}" placeholder="Groceries"></div>
+    <div class="field"><label>Emoji (optional)</label><input id="tlEmoji" maxlength="${LIST_EMOJI_MAX}" value="${isEdit ? escapeHtml(existing.emoji||'') : ''}" placeholder="Pick one from the emoji keyboard"></div>
     <div class="field"><label>Colour</label>
-      <div class="swatches" id="tlSwatches">${PALETTE.map((c,i)=>`<div class="swatch ${i===0?'selected':''}" style="background:${c.hex};" data-tlcolor="${c.hex}" title="${c.name}"></div>`).join('')}</div>
+      <div class="swatch-grid" id="tlSwatches">${swatches}</div>
     </div>
     <div class="modal-actions">
-      <button class="btn btn-ghost" id="tlCancel">Cancel</button>
-      <button class="btn btn-primary" id="tlSave">Save</button>
+      ${isEdit ? `<button class="btn btn-danger" id="tlDelete" type="button">Delete list</button>` : ''}
+      <button class="btn btn-ghost" id="tlCancel" type="button">Cancel</button>
+      <button class="btn btn-primary" id="tlSave" type="button">Save</button>
     </div>
   `);
-  let color = PALETTE[0].hex;
   document.querySelectorAll('[data-tlcolor]').forEach(sw=>sw.onclick = ()=>{
     color = sw.dataset.tlcolor;
     document.querySelectorAll('[data-tlcolor]').forEach(s=>s.classList.toggle('selected', s===sw));
   });
   document.getElementById('tlCancel').onclick = closeModal;
+
+  // Save: validate first (cheap, no I/O), then change state, then one save.
   document.getElementById('tlSave').onclick = async ()=>{
-    const name = document.getElementById('tlName').value.trim();
+    const name = document.getElementById('tlName').value.trim().slice(0, LIST_NAME_MAX);
+    const emoji = document.getElementById('tlEmoji').value.trim().slice(0, LIST_EMOJI_MAX);
     if(!name){ toast('Give the list a name.', 'error'); return; }
-    const id = uid();
-    state.todos.lists.push({id, name, color, emoji: document.getElementById('tlEmoji').value.trim()});
-    state.todoView.listId = id;
+    const clash = state.todos.lists.find(l=>l.id !== existing?.id && (l.name||'').trim().toLowerCase() === name.toLowerCase());
+    if(clash){ toast(`There's already a list called "${clash.name}".`, 'error'); return; }
+    if(isEdit){
+      // Edit in place: same id, so its to-dos and sections stay attached.
+      const list = todoList(existing.id);
+      if(!list){ closeModal(); toast('That list was deleted on another device.', 'error'); render(); return; }
+      list.name = name; list.emoji = emoji; list.color = safeListColor(color);
+    } else {
+      const id = uid();
+      state.todos.lists.push({id, name, color: safeListColor(color), emoji});
+      todoView().listId = id;
+    }
     await saveState(); closeModal(); render();
+  };
+
+  if(!isEdit) return;
+  /* Delete keeps the to-dos: they move to "no list" and show under Unsorted in
+     All / Today, so nothing typed is lost by removing a list. The list's
+     sections go with it, since a section only exists inside its list. */
+  document.getElementById('tlDelete').onclick = async ()=>{
+    const list = todoList(existing.id);
+    if(!list){ closeModal(); render(); return; }
+    const count = state.todos.items.filter(t=>t.listId === list.id).length;
+    const msg = count
+      ? `Delete the "${list.name}" list?\n\nIts ${count} to-do${count===1?'':'s'} won't be deleted. ${count===1?'It moves':'They move'} to Unsorted.`
+      : `Delete the "${list.name}" list?`;
+    if(!confirm(msg)) return;
+    state.todos.items.forEach(t=>{ if(t.listId === list.id){ t.listId = ''; t.sectionId = null; } });
+    state.todos.sections = state.todos.sections.filter(sec=>sec.listId !== list.id);
+    state.todos.lists = state.todos.lists.filter(l=>l.id !== list.id);
+    todoView().listId = 'all';
+    await saveState(); closeModal(); render();
+    toast(`"${list.name}" deleted.`, 'success');
   };
 }
 
@@ -9846,7 +9937,9 @@ function attachHandlers(){
   const addTodoBtn = document.getElementById('addTodoBtn');
   if(addTodoBtn) addTodoBtn.onclick = ()=>todoModal(null, todoView().listId);
   const addTodoListBtn = document.getElementById('addTodoListBtn');
-  if(addTodoListBtn) addTodoListBtn.onclick = todoListModal;
+  if(addTodoListBtn) addTodoListBtn.onclick = ()=>todoListModal();   // arrow: don't pass the click event as "existing"
+  const editTodoListBtn = document.getElementById('editTodoListBtn');
+  if(editTodoListBtn) editTodoListBtn.onclick = ()=>{ const l = todoList(todoView().listId); if(l) todoListModal(l); };
   const addTodoSectionBtn = document.getElementById('addTodoSectionBtn');
   if(addTodoSectionBtn) addTodoSectionBtn.onclick = ()=>todoSectionModal(todoView().listId);
   document.querySelectorAll('[data-todocollapse]').forEach(el=>el.onclick = (e)=>{
