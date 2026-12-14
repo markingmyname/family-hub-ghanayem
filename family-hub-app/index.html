@@ -9243,7 +9243,10 @@ function widgetSettingsHtml(){
       </div>
       <div id="widgetCodeBox" hidden style="margin-top:8px;">
         <p style="font-size:12px; line-height:1.5; margin:0 0 4px;"><strong>Your widget code (shown once).</strong> Paste it into the widget's setup in Scriptable. Anyone with it can read the summary above, so don't post it anywhere.</p>
-        <textarea id="widgetCode" readonly rows="3" style="width:100%; font-size:11px; font-family:ui-monospace,monospace;"></textarea>
+        <!-- Not readonly: Safari on iPhone won't select text in a read-only box. Typing is undone in attachWidgetHandlers. -->
+        <textarea id="widgetCode" rows="4" inputmode="none" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Widget code"
+          style="width:100%; font-size:11px; font-family:ui-monospace,monospace; word-break:break-all;"></textarea>
+        <p style="font-size:11px; color:var(--ink-soft); margin:2px 0 0;">Tap the code to select all of it, or use the copy button.</p>
         <button class="btn btn-ghost" id="widgetCopyCode" type="button" style="font-size:12px; margin-top:4px;">📋 Copy widget code</button>
       </div>
       <div id="widgetMsg" style="font-size:12px; margin-top:6px; min-height:15px; color:var(--ink-soft);"></div>
@@ -9290,6 +9293,19 @@ function attachWidgetHandlers(){
   const revokeShown = () => revokeBtn.style.display !== 'none';
   const when = iso => iso ? new Date(iso).toLocaleString(undefined, {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'}) : 'never';
   let scriptText = '';   // fetched ahead of the tap: iPhone Safari only lets a tap copy text that's ready right then
+  let shownCode = '';    // the code currently in the box; typing in the box is put back to this
+
+  /* SELECTING THE CODE ON AN iPHONE
+     The code is base64url, so it contains '-' and '_'. Safari treats those as
+     word breaks, so a long-press grabbed only a chunk. A tap now selects the
+     whole code. setSelectionRange is used because select() does nothing in
+     iPhone Safari; it runs a moment after the tap because Safari places the
+     cursor where the finger landed after the click event. */
+  const selectWholeCode = ()=>{ setTimeout(()=>{ try{ codeEl.setSelectionRange(0, codeEl.value.length); }catch(_){} }, 0); };
+  codeEl.addEventListener('click', selectWholeCode);
+  codeEl.addEventListener('focus', selectWholeCode);
+  // The box isn't read-only (see the markup), so undo any typing or cutting.
+  codeEl.addEventListener('input', ()=>{ if(codeEl.value !== shownCode){ codeEl.value = shownCode; selectWholeCode(); } });
 
   /* Copy inside the tap itself. Falls back to selecting the text so the
      person can copy it by hand if the browser refuses. */
@@ -9297,7 +9313,7 @@ function attachWidgetHandlers(){
     try{ await navigator.clipboard.writeText(text); msg(label + ' copied.'); }
     catch(err){
       console.warn('[widgets] clipboard refused', err);
-      if(selectEl){ selectEl.focus(); selectEl.select(); }
+      if(selectEl){ selectEl.focus(); try{ selectEl.setSelectionRange(0, selectEl.value.length); }catch(_){ selectEl.select(); } }
       msg('Your browser blocked copying. Select the text and copy it by hand.', true);
     }
   };
@@ -9343,7 +9359,8 @@ function attachWidgetHandlers(){
     try{
       const widgetKey = await cloudSync._rpc('fh_widget_key_create', {});
       if(typeof widgetKey !== 'string' || !/^fhw_[0-9a-f]{64}$/.test(widgetKey)) throw new Error('The database sent back an unexpected widget key.');
-      codeEl.value = widgetCodeFor(widgetKey);
+      shownCode = widgetCodeFor(widgetKey);
+      codeEl.value = shownCode;
       codeBox.hidden = false;
       // Send a summary now so the widget has something to show on its first run.
       widgetFeed.reset();
@@ -9363,7 +9380,7 @@ function attachWidgetHandlers(){
     try{
       await cloudSync._rpc('fh_widget_key_revoke', {});
       widgetFeed.reset();
-      codeBox.hidden = true; codeEl.value = '';
+      codeBox.hidden = true; shownCode = ''; codeEl.value = '';
       msg('Widgets turned off.');
       await refreshStatus();
     }catch(err){
