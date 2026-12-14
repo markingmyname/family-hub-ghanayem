@@ -58,8 +58,10 @@ const THEME = {
   overdue: new Color('#FFD1D1'),
   shade: [new Color('#000000', 0.10), new Color('#000000', 0.55)],   // over photos, for legibility
   noPhoto: [new Color('#F7A78F'), new Color('#E8607A')],             // when no photo is picked
-  titleFont: name => Font.custom('MarkerFelt-Wide', name),
-  itemFont: size => Font.custom('Noteworthy-Bold', size),
+  // Named fonts are made with new Font(name, size); Scriptable has no Font.custom.
+  // If iOS lacks a name, it falls back to the system font rather than failing.
+  titleFont: size => new Font('MarkerFelt-Wide', size),
+  itemFont: size => new Font('Noteworthy-Bold', size),
   smallFont: size => Font.mediumRoundedSystemFont(size),
 };
 
@@ -84,7 +86,19 @@ try {
   }
 } catch (err) {
   console.error('[FamilyHub] unhandled: ' + (err && err.stack || err));
-  const w = messageWidget('Family Hub widget hit a problem', String(err && err.message || err));
+  // Last-resort screen built from the plainest parts only (system font, plain
+  // colour), so a bug in the themed drawing can't also break the error screen.
+  const w = new ListWidget();
+  w.backgroundColor = new Color('#E8607A');
+  w.setPadding(14, 14, 14, 14);
+  const t = w.addText('Family Hub widget hit a problem');
+  t.font = Font.boldSystemFont(14);
+  t.textColor = Color.white();
+  w.addSpacer(6);
+  const d = w.addText(String(err && err.message || err));
+  d.font = Font.systemFont(11);
+  d.textColor = Color.white();
+  w.addSpacer();
   if (config.runsInWidget) Script.setWidget(w); else await w.presentMedium();
 }
 Script.complete();
@@ -501,7 +515,7 @@ function dueLabel(due, today) {
   const [y, m, d] = due.split('-').map(Number);
   const date = new Date(y, m - 1, d);
   const t = new Date(); t.setHours(0, 0, 0, 0);
-  const days = Math.round((date - t) / 86400000);
+  const days = Math.round((date.getTime() - t.getTime()) / 86400000);   // round: absorbs a daylight-saving hour
   if (days === 1) return { text: 'Tomorrow', late: false };
   if (days < 7) return { text: date.toLocaleDateString(undefined, { weekday: 'short' }), late: false };
   return { text: date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }), late: false };
