@@ -4979,34 +4979,57 @@ function eventModal(existing, presetDate){
     return sel ? sel.value : 'one';
   };
 
+  /* Two-way sync rule for every change made in this editor: Google first, the
+     board second. If Google refuses, the board is left alone and the editor
+     stays open, so the app never shows something the family calendar doesn't
+     have (the next pull would undo it anyway). Outlook, when connected, is
+     best-effort and never blocks. */
+  const google = services.find(s=>s.key==='google');
+  const needGoogle = ()=>{
+    toast('Sign in to Google first (Sync panel). Changes are made in the Ghanayem family calendar.', 'error');
+  };
+
   if(isEdit) document.getElementById('evDelete').onclick = async ()=>{
+    if(!google){ needGoogle(); return; }
     const wholeSeries = inSeries && scopeValue()==='all';
-    const errs = [];
-    if(wholeSeries){
-      const members = seriesMembers(ev.seriesId);
-      /* DELIBERATELY DOES NOT DELETE THE SERIES FROM THE CONNECTED CALENDAR.
-         This was the most dangerous call in the app: one tap removed an entire
-         recurring series from the shared household calendar, for every person
-         it is shared with, with no undo. Family Hub drops its own copies and
-         leaves the provider alone. */
-      const linkedSeries = services.filter(s=>ev[s.seriesField] || members.some(m=>m[s.idField])).map(s=>s.label);
-      state.events = state.events.filter(e=>e.seriesId!==ev.seriesId);
-      await saveState(); closeModal(); render();
-      if(linkedSeries.length) toast(`Series removed from Family Hub (${members.length} events). It's still in ${linkedSeries.join(' & ')} and will come back on the next sync — delete it there to remove it for good.`, 'success');
-      else toast(`Series deleted (${members.length} events).`, 'success');
+    const members = wholeSeries ? seriesMembers(ev.seriesId) : [];
+    /* Deleting from the shared calendar removes it for everyone who can see
+       it, so confirm. Google keeps deleted events in its trash. */
+    const what = wholeSeries ? `every "${ev.title}" in this series (${members.length} here)` : `"${ev.title}" on ${ev.date}`;
+    if(!confirm(`Delete ${what} from the Ghanayem family calendar?\n\nIt's removed for everyone. Google Calendar keeps deleted events in its trash for 30 days.`)) return;
+
+    try{
+      if(wholeSeries){
+        if(!ev.seriesGoogleId) throw new Error('This series has no Google link.');
+        await google.api.removeSeries(ev.seriesGoogleId);
+      } else {
+        const gid = await google.api.resolveInstanceId(ev);
+        if(!gid) throw new Error('Google has no event for this date.');
+        await google.api.remove({ ...ev, googleId: gid });
+      }
+    }catch(err){
+      console.error('[calendar] Google delete failed; board unchanged.', err);
+      toast('Couldn\'t delete it from Google Calendar, so nothing was removed. ' + (err && err.message ? err.message : ''), 'error');
       return;
     }
-    /* DELIBERATELY DOES NOT DELETE FROM THE CONNECTED CALENDAR.
-       The household shares ONE Google calendar, so a delete here would remove
-       the event from everybody's calendar, not just this board. Worse, two
-       duplicate rows carry the SAME googleId, so deleting either copy would
-       destroy the one real event behind both. Family Hub removes it from its
-       own board only. See the matching note on the series branch above. */
-    const linked = services.filter(s=>ev[s.idField]).map(s=>s.label);
-    state.events = state.events.filter(e=>e.id!==ev.id);
+
+    /* Outlook copies (only events this app also sent there): best effort. */
+    const outlook = services.find(s=>s.key==='outlook');
+    let outlookFailed = false;
+    if(outlook){
+      try{
+        if(wholeSeries){ if(ev.seriesGraphId) await outlook.api.removeSeries(ev.seriesGraphId); }
+        else if(ev.graphId) await outlook.api.remove(ev);
+      }catch(err){ outlookFailed = true; console.warn('[calendar] Outlook delete failed.', err); }
+    }
+
+    /* Drop every row for what was deleted, including any copy of the same
+       Google event, so nothing reappears before the next pull. */
+    if(wholeSeries) state.events = state.events.filter(e=>e.seriesId!==ev.seriesId && e.seriesGoogleId!==ev.seriesGoogleId);
+    else state.events = state.events.filter(e=>e.id!==ev.id && !(ev.googleId && e.googleId===ev.googleId));
     await saveState(); closeModal(); render();
-    if(linked.length) toast(`Removed from Family Hub. It's still in ${linked.join(' & ')} and will come back on the next sync — delete it there to remove it for good.`, 'success');
-    else toast('Event deleted.', 'success');
+    if(outlookFailed) toast('Deleted from Google Calendar. Outlook delete failed — remove it there.', 'error');
+    else toast(wholeSeries ? `Series deleted from the family calendar (${members.length} events).` : 'Deleted from the family calendar.', 'success');
   };
 
   document.getElementById('evSave').onclick = async ()=>{
@@ -5021,21 +5044,28 @@ function eventModal(existing, presetDate){
        would remove it. Fail before doing anything rather than save a row that
        disappears. Checked against the services captured when the modal opened,
        because those are the ones the push loops below use. */
-    if(!isEdit && !googleWritable){
-      toast('Sign in to Google first (Sync panel). Events are saved to the Ghanayem family calendar.', 'error');
-      return;
-    }
+    if(!googleWritable){ needGoogle(); return; }
 
     /* ---- Edit applied to the whole series ---- */
     if(inSeries && scopeValue()==='all'){
       const members = seriesMembers(ev.seriesId);
-      members.forEach(m=>{ m.title = title; m.personIds = personIds.slice(); m.time = time; m.endTime = endTime; });
+      const next = { ...members[0], title, personIds: personIds.slice(), time, endTime };
+      try{
+        if(!ev.seriesGoogleId) throw new Error('This series has no Google link.');
+        await google.api.updateSeries(ev.seriesGoogleId, next);
+      }catch(err){
+        console.error('[calendar] Google series update failed; board unchanged.', err);
+        toast('Couldn\'t update the series in Google Calendar, so nothing was changed. ' + (err && err.message ? err.message : ''), 'error');
+        return;
+      }
       const errs = [];
       for(const s of services){
+        if(s.key==='google') continue;
         const masterId = ev[s.seriesField];
         if(!masterId) continue;
-        try{ await s.api.updateSeries(masterId, members[0]); }catch(e){ errs.push(s.label); }
+        try{ await s.api.updateSeries(masterId, next); }catch(e){ errs.push(s.label); }
       }
+      members.forEach(m=>{ m.title = title; m.personIds = personIds.slice(); m.time = time; m.endTime = endTime; });
       await saveState(); closeModal(); render();
       if(errs.length) toast('Series updated here, but sync failed for '+errs.join(' & ')+'.', 'error');
       else toast(`Series updated (${members.length} events).`, 'success');
@@ -5092,8 +5122,15 @@ function eventModal(existing, presetDate){
     for(const s of services){
       const box = document.getElementById('svc_'+s.key);
       const want = box && box.checked;
-      const hasId = !!data[s.idField];
+      let hasId = !!data[s.idField];
       try{
+        /* A series row not yet adopted by a pull: find its Google instance so
+           this edit updates that occurrence instead of pushing a second event. */
+        if(s.key==='google' && !hasId && data.seriesGoogleId){
+          const gid = await s.api.resolveInstanceId(data);
+          if(!gid) throw new Error('Google has no event for this date.');
+          data.googleId = gid; hasId = true;
+        }
         if(want && !hasId){ data[s.idField] = await s.api.push(data); if(!data.source) data.source = s.key; }
         else if(want && hasId){ await s.api.update(data); }
         else if(!want && hasId){
@@ -5108,10 +5145,14 @@ function eventModal(existing, presetDate){
         }
       }catch(e){ errs.push(s.label); console.error('[calendar] event sync failed:', s.label, e); }
     }
-    /* Same rule as the series branch: a new event Google did not accept is
-       not saved, rather than saved and then silently removed by the cleanup. */
-    if(!isEdit && !data.googleId){
-      toast('Couldn\'t add the event to the Google family calendar, so nothing was saved. Reconnect Google and try again.', 'error');
+    /* Google refused (new or edit): leave the board as it was and keep the
+       editor open so nothing typed is lost. A new event saved without Google
+       would be removed by the cleanup; an edit saved without Google would be
+       undone by the next pull. */
+    if(!data.googleId || errs.includes(google.label)){
+      toast(isEdit
+        ? 'Couldn\'t update Google Calendar, so nothing was changed. Reconnect Google and try again.'
+        : 'Couldn\'t add the event to the Google family calendar, so nothing was saved. Reconnect Google and try again.', 'error');
       return;
     }
     if(isEdit){
@@ -7827,7 +7868,14 @@ const googleSync = {
     if(useOAuth) headers.Authorization = 'Bearer '+this.accessToken;
     else url += (url.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(key);
 
-    const res = await fetch(url, { ...opts, headers });
+    /* `allowGone` is ours, not fetch's: strip it before the request. */
+    const { allowGone, ...fetchOpts } = opts;
+    const res = await fetch(url, { ...fetchOpts, headers });
+    /* A delete of an event that is already gone (deleted in Google, or by
+       another device a moment earlier) has done its job. Google answers 410
+       for a deleted event and 404 for an unknown one. Only callers that pass
+       allowGone get this; for everyone else a 404 still means a wrong calendar. */
+    if(allowGone && (res.status===404 || res.status===410)) return null;
     if(res.status===401){ this.accessToken=null; this.expiresAt=0; this._clearSession(); throw new Error('Google session expired — connect again.'); }
     if(res.status===403){
       throw new Error(useOAuth
@@ -7951,7 +7999,27 @@ const googleSync = {
   },
   async push(e){ this._requireWrite(); await this.ensureToken(); const r = await this._api('/calendars/'+this._calId()+'/events',{method:'POST', body:JSON.stringify(this._toBody(e))}); return r.id; },
   async update(e){ if(!e.googleId) return; this._requireWrite(); await this.ensureToken(); await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(e.googleId),{method:'PATCH', body:JSON.stringify(this._toBody(e))}); },
-  async remove(e){ if(!e.googleId) return; this._requireWrite(); await this.ensureToken(); await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(e.googleId),{method:'DELETE'}); },
+  /* Deletes the event from the family calendar for everyone. Already-gone
+     counts as success (see allowGone in _api). */
+  async remove(e){ if(!e.googleId) return; this._requireWrite(); await this.ensureToken(); await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(e.googleId),{method:'DELETE', allowGone:true}); },
+
+  /* A series added here is pushed as one master event; its rows only learn
+     their own Google instance id on the next pull. Editing or deleting one of
+     those rows before then used to create a second, separate Google event (a
+     duplicate) or do nothing in Google. This asks Google for the instance on
+     that row's date instead. Queries one day either side because Google
+     returns instances by UTC instant and the row's date is local.
+     Returns the instance id, or null if Google has no instance that day. */
+  async resolveInstanceId(e){
+    if(e.googleId) return e.googleId;
+    if(!e.seriesGoogleId || !e.date) return null;
+    this._requireWrite(); await this.ensureToken();
+    const from = new Date(parseDate(e.date)); from.setDate(from.getDate()-1);
+    const to = new Date(parseDate(e.date)); to.setDate(to.getDate()+2);
+    const data = await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(e.seriesGoogleId)+'/instances?timeMin='+from.toISOString()+'&timeMax='+to.toISOString()+'&maxResults=10');
+    const hit = (data && data.items || []).find(it=>it.status!=='cancelled' && this._parseStart(it).date===e.date);
+    return hit ? hit.id : null;
+  },
 
   /* ---- Series: one master event with an RRULE, not N separate events ---- */
   async pushSeries(first, freq, count){
@@ -7967,12 +8035,21 @@ const googleSync = {
   async updateSeries(masterId, first){
     if(!masterId) return;
     this._requireWrite(); await this.ensureToken();
-    await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(masterId),{method:'PATCH', body:JSON.stringify(this._toBody(first))});
+    /* Keep the master's own first date. `first` is the earliest row on this
+       board, but a series pulled from Google only has rows from 30 days back,
+       so its date can be later than the real start. Patching with it moved the
+       series' start forward and erased every earlier occurrence in Google.
+       One extra read (the master) to avoid that. */
+    const path = '/calendars/'+this._calId()+'/events/'+encodeURIComponent(masterId);
+    const master = await this._api(path);
+    const startDate = (master && this._parseStart(master).date) || first.date;
+    await this._api(path,{method:'PATCH', body:JSON.stringify(this._toBody({...first, date:startDate}))});
   },
+  /* Deletes the master event, which removes every occurrence for everyone. */
   async removeSeries(masterId){
     if(!masterId) return;
     this._requireWrite(); await this.ensureToken();
-    await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(masterId),{method:'DELETE'});
+    await this._api('/calendars/'+this._calId()+'/events/'+encodeURIComponent(masterId),{method:'DELETE', allowGone:true});
   }
 };
 
