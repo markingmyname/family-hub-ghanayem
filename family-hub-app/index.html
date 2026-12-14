@@ -2405,6 +2405,150 @@ function boardFingerprint(board){
   return synPrint(copy);
 }
 
+/* ===================== Home screen widget summary =====================
+   What the iPhone widgets (Scriptable) read. Built here, on the device, from
+   the same state the app draws, and sent with fh_widget_put after a save.
+   See WIDGET_SETUP_SQL for the database side and widgets/family-hub-widget.js
+   for the widget script that reads it.
+
+   ONLY what a widget shows goes in. Never budget, PINs, notes, photos,
+   rewards or points. Housekeeping jobs go in as numbers only (how often,
+   last done) so the widget can count what's due on whatever day it draws,
+   even if nobody has opened the app since.
+
+   The shape is versioned (v:1). family_hub_widget_get hands it to the widget
+   as is, and fh_widget_put refuses anything that isn't v:1, so changing a
+   field here means changing the widget script in the same commit. */
+const WIDGET_SUMMARY_VERSION = 1;
+const WIDGET_DAYS_AHEAD = 13;          // today + 13 = two weeks of events
+const WIDGET_MAX_EVENTS = 200;
+const WIDGET_MAX_TODOS = 60;           // far more than a large widget can show
+const WIDGET_TEXT_MAX = 120;           // characters kept from a title
+
+function widgetSummary(now){
+  const today = fmtDate(now);
+  const last = new Date(now); last.setDate(last.getDate() + WIDGET_DAYS_AHEAD);
+  const lastDay = fmtDate(last);
+  const clip = s => String(s == null ? '' : s).slice(0, WIDGET_TEXT_MAX);
+  // A colour reaches the widget only as #rrggbb (same rule the app uses for lists).
+  const colorOf = c => safeListColor(c);
+  const personColor = {};
+  (state.people || []).forEach(p=>{ if(p && p.id) personColor[p.id] = colorOf(p.color); });
+
+  // Events: today through two weeks out, in time order. Recurring events are
+  // already stored one per date, so no repeat rules need to be worked out here.
+  const events = (state.events || [])
+    .filter(e=>e && typeof e.date === 'string' && e.date >= today && e.date <= lastDay)
+    .sort((a,b)=>(a.date + (a.time || '')).localeCompare(b.date + (b.time || '')))
+    .slice(0, WIDGET_MAX_EVENTS)
+    .map(e=>{
+      const pid = Array.isArray(e.personIds) && e.personIds.length ? e.personIds[0] : e.personId;
+      return { d: e.date, t: e.time || '', te: e.endTime || '', title: clip(e.title || e.name), c: personColor[pid] || LIST_COLOR_FALLBACK };
+    });
+
+  // To-dos: open, top level (no subtasks). Dated ones first, soonest first,
+  // then the rest in list order and the family's own manual order.
+  const listIndex = {};
+  (state.todos.lists || []).forEach((l,i)=>{ listIndex[l.id] = i; });
+  const open = (state.todos.items || []).filter(t=>t && !t.done && !t.parentId);
+  const todos = open.slice()
+    .sort((a,b)=>(a.due || '9999-99-99').localeCompare(b.due || '9999-99-99')
+               || ((listIndex[a.listId] ?? 1e6) - (listIndex[b.listId] ?? 1e6))
+               || ((a.order ?? 0) - (b.order ?? 0)))
+    .slice(0, WIDGET_MAX_TODOS)
+    .map(t=>{
+      const l = todoList(t.listId);
+      return { title: clip(t.title), list: l ? clip(l.name) : '', emoji: l ? clip(l.emoji || '').slice(0, 8) : '',
+               c: l ? colorOf(l.color) : LIST_COLOR_FALLBACK, due: t.due || '', flag: !!t.flagged };
+    });
+
+  // Housekeeping: frequency + last-done date per active job. The widget counts
+  // "due" (days since last done >= how often) and "done today" (last done today).
+  const chores = ((state.housekeeping && state.housekeeping.tasks) || [])
+    .filter(t=>t && !t.paused)
+    .map(t=>({ f: Math.max(1, Number(t.freqDays) || 7), l: t.lastDone || '' }));
+
+  // Habits: how many daily habits the family has, and how many were ticked on
+  // today and yesterday (yesterday covers a widget drawn just after midnight
+  // from a summary sent the evening before).
+  const daily = ((state.habits && state.habits.items) || []).filter(h=>h && h.type === 'daily');
+  const yest = new Date(now); yest.setDate(yest.getDate() - 1);
+  const habitsDone = {};
+  [yest, now].forEach(d=>{ habitsDone[fmtDate(d)] = daily.filter(h=>habitDone(h, d)).length; });
+
+  return {
+    v: WIDGET_SUMMARY_VERSION,
+    // No "sent at" time in here on purpose: it would make every summary
+    // different and defeat the skip-if-unchanged check. The database stamps
+    // updated_at when it stores one, and the widget reads that instead.
+    today,
+    events,
+    todos, todoOpen: open.length,
+    chores,
+    habitsDaily: daily.length, habitsDone
+  };
+}
+
+/* Sends the summary after saves. Quiet by design: widgets are optional, so a
+   family that never ran WIDGET_SETUP_SQL or never made a key must see no
+   errors and pay almost nothing.
+   - Only when signed in (member mode): fh_widget_put works out the family from
+     the sign-in, and the older family-code path has no widget function.
+   - Skips the send when the summary is byte-for-byte what was last sent.
+     today's date is inside it, so the first save of a new day still goes out.
+   - 'no-key' from the database: nobody made a widget key. Ask again at most
+     every 10 minutes instead of on every save.
+   - Function missing (setup SQL not run): stop asking until the app reloads. */
+const widgetFeed = {
+  _timer: null,
+  _lastSent: '',          // JSON of the last summary the database accepted
+  _noKeyUntil: 0,         // ms timestamp; skip sends before this
+  _missing: false,        // the widget SQL isn't installed in this project
+
+  queuePublish(){
+    clearTimeout(this._timer);
+    // 1.5 s debounce: a burst of edits becomes one send.
+    this._timer = setTimeout(()=>{ this.publish().catch(()=>{}); }, 1500);
+  },
+
+  /* force: send even if unchanged and even inside the no-key pause. Used right
+     after a key is made, so the widget has something to show straight away. */
+  async publish(force){
+    if(this._missing || cloudSync.mode() !== 'member') return 'skipped';
+    if(!force && Date.now() < this._noKeyUntil) return 'skipped';
+    let json;
+    try{ json = JSON.stringify(widgetSummary(new Date(syncNow()))); }
+    catch(err){
+      console.error('[widgets] building the summary failed', err);
+      dailyLog.event('sync', 'Widget summary could not be built: ' + (err && err.message || err));
+      return 'error';
+    }
+    if(!force && json === this._lastSent) return 'unchanged';
+    try{
+      const res = await cloudSync._rpc('fh_widget_put', { summary: JSON.parse(json) });
+      if(res === 'no-key'){ this._noKeyUntil = Date.now() + 10 * 60 * 1000; this._lastSent = ''; return 'no-key'; }
+      this._lastSent = json; this._noKeyUntil = 0;
+      console.info('[widgets] summary sent', json.length, 'bytes');
+      return 'stored';
+    }catch(err){
+      const msg = String(err && err.message || err);
+      // A function that doesn't exist yet comes back as a 404, which
+      // cloudErrorMessage() words as "...setup SQL hasn't run...".
+      if(/setup SQL hasn.t run/i.test(msg) && !err.offline){
+        this._missing = true;
+        console.info('[widgets] widget SQL not installed; widget summary is off until reload');
+        return 'missing';
+      }
+      console.warn('[widgets] sending the summary failed', msg);
+      if(!err.offline) dailyLog.event('sync', 'Widget summary could not be sent: ' + msg);
+      return 'error';
+    }
+  },
+
+  // After a key is made or removed: start fresh and stop skipping.
+  reset(){ this._lastSent = ''; this._noKeyUntil = 0; this._missing = false; }
+};
+
 const cloudSync = {
   status: 'off',        // off | connecting | live | offline | error
   /* Who is signed in on this device, and what that opens. Exactly one of:
@@ -2443,6 +2587,10 @@ const cloudSync = {
     if(status === 'error' && detail && this.detail !== detail){
       try{ dailyLog.event('sync', detail, { status: status }); }catch(_){}
     }
+    /* Coming live (app opened, or back online): refresh the widget summary.
+       Covers a new day with no edits yet, since today's date is part of it.
+       Only on the change INTO live, not on every poll that stays live. */
+    if(status === 'live' && this.status !== 'live') widgetFeed.queuePublish();
     this.status = status;
     this.detail = detail || '';
     /* The avatar carries the status now that the cloud icon is gone, and
@@ -2656,6 +2804,9 @@ const cloudSync = {
          write must never hold up the next edit, and the queue inside takes
          care of retrying. */
       dailyLog.record(stamped.changes, syncNow(), signedInPerson());
+      // Home screen widgets read a summary of the board; send the new one.
+      // Debounced and skipped when nothing a widget shows has changed.
+      widgetFeed.queuePublish();
       if(stamped.entries.length) render();
     }catch(err){
       /* Nothing is lost — the edit is already saved on this device, and the next
@@ -8687,6 +8838,161 @@ select cron.schedule('family-hub-seal-day', '30 * * * *', 'select public.fh_seal
 -- And after a day or two, what it has sealed:
 --   select day, entries, sealed_at from family_hub_log_sealed order by day desc;`;
 
+/* Home screen widgets (Scriptable on iPhone). Run once, after the setup SQL.
+   Kept separate so a mistake here can never stop the main setup going in.
+
+   HOW IT FITS TOGETHER
+   - A signed-in member makes a widget key in Settings (fh_widget_key_create).
+     Only a SHA-256 hash of the key is stored; the key itself is shown once.
+   - While a key exists, every device that saves the board also sends a small
+     summary (fh_widget_put): the next two weeks of events, open to-dos, and
+     what Housekeeping and Habits need to count. No budget, PINs, notes or
+     photos -- the summary is built in widgetSummary() in this file.
+   - The widget calls family_hub_widget_get(key) with the public project key.
+     That function reads the summary and nothing else: no board, no writes.
+   - Revoking deletes the key and the summary, so an old copy of the key on a
+     lost phone opens nothing.
+   Uses only built-in Postgres (gen_random_uuid, sha256): no extension needed. */
+const WIDGET_SETUP_SQL = `-- Family Hub — home screen widgets. Run once, AFTER the main setup SQL.
+-- Safe to run again. It never touches your family's board.
+
+-- One key per family. family_id is the primary key, so there is never a second,
+-- forgotten key: making a new one replaces the old.
+create table if not exists public.family_hub_widget_keys (
+  family_id    text primary key references public.family_hub_state(family_id) on delete cascade,
+  key_hash     text not null unique check (key_hash ~ '^[0-9a-f]{64}$'),
+  created_by   uuid references auth.users(id) on delete set null,
+  created_at   timestamptz not null default now(),
+  last_used_at timestamptz
+);
+alter table public.family_hub_widget_keys enable row level security;
+revoke all on table public.family_hub_widget_keys from anon, authenticated;
+
+-- The summary the widgets read. One row per family, replaced on each save.
+create table if not exists public.family_hub_widget (
+  family_id  text primary key references public.family_hub_state(family_id) on delete cascade,
+  summary    jsonb not null check (jsonb_typeof(summary) = 'object'),
+  updated_at timestamptz not null default now()
+);
+alter table public.family_hub_widget enable row level security;
+revoke all on table public.family_hub_widget from anon, authenticated;
+
+-- Make (or replace) the family's widget key. Returns the key ONCE; only its
+-- hash is kept. 'fhw_' + 64 hex characters from two random UUIDs (244 random
+-- bits), far past guessing.
+create or replace function public.fh_widget_key_create()
+returns text
+language plpgsql volatile security definer set search_path = '' as $$
+declare
+  fid    text;
+  newkey text;
+begin
+  select m.family_id into fid from public.family_hub_members m where m.user_id = auth.uid();
+  if fid is null then raise exception 'not on a family list' using errcode = '42501'; end if;
+  newkey := 'fhw_' || replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', '');
+  insert into public.family_hub_widget_keys (family_id, key_hash, created_by, created_at, last_used_at)
+  values (fid, encode(sha256(convert_to(newkey, 'UTF8')), 'hex'), auth.uid(), now(), null)
+  on conflict (family_id) do update
+    set key_hash = excluded.key_hash, created_by = excluded.created_by,
+        created_at = excluded.created_at, last_used_at = null;
+  return newkey;
+end;
+$$;
+
+-- Is there a key, and when was it last used by a widget?
+create or replace function public.fh_widget_key_status()
+returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select coalesce(
+    (select jsonb_build_object('active', true, 'created_at', k.created_at, 'last_used_at', k.last_used_at,
+                               'summary_at', (select w.updated_at from public.family_hub_widget w where w.family_id = k.family_id))
+       from public.family_hub_widget_keys k
+       join public.family_hub_members m on m.family_id = k.family_id
+      where m.user_id = auth.uid()),
+    jsonb_build_object('active', false));
+$$;
+
+-- Turn widgets off: the key and the summary both go.
+create or replace function public.fh_widget_key_revoke()
+returns void
+language plpgsql volatile security definer set search_path = '' as $$
+declare fid text;
+begin
+  select m.family_id into fid from public.family_hub_members m where m.user_id = auth.uid();
+  if fid is null then raise exception 'not on a family list' using errcode = '42501'; end if;
+  delete from public.family_hub_widget_keys k where k.family_id = fid;
+  delete from public.family_hub_widget w where w.family_id = fid;
+end;
+$$;
+
+-- A device sends the latest summary. Stored only while the family has a key,
+-- so nothing sits in the table that no widget reads.
+create or replace function public.fh_widget_put(summary jsonb)
+returns text
+language plpgsql volatile security definer set search_path = '' as $$
+declare fid text;
+begin
+  select m.family_id into fid from public.family_hub_members m where m.user_id = auth.uid();
+  if fid is null then raise exception 'not on a family list' using errcode = '42501'; end if;
+  if summary is null or jsonb_typeof(summary) <> 'object' or (summary ->> 'v') is distinct from '1' then
+    raise exception 'widget summary is not in the expected shape' using errcode = '22023';
+  end if;
+  if octet_length(summary::text) > 262144 then
+    raise exception 'widget summary is too large' using errcode = '22023';
+  end if;
+  if not exists (select 1 from public.family_hub_widget_keys k where k.family_id = fid) then
+    return 'no-key';
+  end if;
+  insert into public.family_hub_widget (family_id, summary, updated_at)
+  values (fid, summary, now())
+  on conflict (family_id) do update set summary = excluded.summary, updated_at = excluded.updated_at;
+  return 'stored';
+end;
+$$;
+
+-- The widget's only door. Public (anon) on purpose -- the key is the lock.
+-- Returns the summary and when it was sent, or null when no device has sent
+-- one yet. A malformed key and an unknown key give the same error, so the
+-- answer never hints at which part was wrong.
+create or replace function public.family_hub_widget_get(widget_key text)
+returns jsonb
+language plpgsql volatile security definer set search_path = '' as $$
+declare
+  khash text;
+  fid   text;
+  used  timestamptz;
+  found_summary jsonb;
+begin
+  if widget_key is null or widget_key !~ '^fhw_[0-9a-f]{64}$' then
+    raise exception 'widget key not recognised' using errcode = '28000';
+  end if;
+  khash := encode(sha256(convert_to(widget_key, 'UTF8')), 'hex');
+  select k.family_id, k.last_used_at into fid, used from public.family_hub_widget_keys k where k.key_hash = khash;
+  if fid is null then raise exception 'widget key not recognised' using errcode = '28000'; end if;
+  -- Stamp "last used" at most once an hour: a widget refreshes many times a
+  -- day and each stamp is a write.
+  if used is null or used < now() - interval '1 hour' then
+    update public.family_hub_widget_keys k set last_used_at = now() where k.family_id = fid;
+  end if;
+  select jsonb_build_object('summary', w.summary, 'updated_at', w.updated_at) into found_summary
+    from public.family_hub_widget w where w.family_id = fid;
+  return found_summary;
+end;
+$$;
+
+-- Supabase grants new functions to everyone by default; take that back and
+-- give each function to exactly who needs it.
+revoke all on function public.fh_widget_key_create() from public, anon;
+revoke all on function public.fh_widget_key_status() from public, anon;
+revoke all on function public.fh_widget_key_revoke() from public, anon;
+revoke all on function public.fh_widget_put(jsonb) from public, anon;
+revoke all on function public.family_hub_widget_get(text) from public;
+grant execute on function public.fh_widget_key_create() to authenticated;
+grant execute on function public.fh_widget_key_status() to authenticated;
+grant execute on function public.fh_widget_key_revoke() to authenticated;
+grant execute on function public.fh_widget_put(jsonb) to authenticated;
+grant execute on function public.family_hub_widget_get(text) to anon, authenticated;`;
+
 let cloudFormOpen = false;
 let codeFormOpen = false;
 
@@ -8839,6 +9145,8 @@ function accountBlockHtml(){
       </div>
     </details>
 
+    ${widgetSettingsHtml()}
+
     <details style="margin-top:8px;">
       <summary style="cursor:pointer; font-size:11.5px; color:var(--ink-soft);">Turn on the nightly log seal (run once)</summary>
       <p style="font-size:12px; color:var(--ink-soft); line-height:1.5; margin:6px 0;">
@@ -8898,7 +9206,168 @@ function activityWhen(ms){
 }
 
 /* Wires up whatever accountBlockHtml() drew. */
+/* ---- Home screen widgets panel (signed-in members only) ----
+   Lives inside the Family sync panel. Its status is fetched only when the
+   section is opened, so the panel opening costs no extra request.
+   The widget code combines the project address, the PUBLIC project key (the
+   same one this page ships with) and the widget key, so the widget needs one
+   paste. Only the widget key part is secret, and it can only read the summary. */
+const WIDGET_SCRIPT_PATH = 'widgets/family-hub-widget.js';   // served next to this page
+const WIDGET_CODE_PREFIX = 'FHW1-';
+
+function widgetSettingsHtml(){
+  return `
+    <details style="margin-top:8px;" id="widgetDetails">
+      <summary style="cursor:pointer; font-size:11.5px; color:var(--ink-soft);">📱 Home screen widgets (iPhone)</summary>
+      <p style="font-size:12px; color:var(--ink-soft); line-height:1.5; margin:6px 0;">
+        Puts the calendar, to-dos, housekeeping and habits on an iPhone home screen with the free <strong>Scriptable</strong> app.
+        Widgets can only read a short summary: the next two weeks of events, open to-dos, and housekeeping and habit counts.
+        Never the budget, PINs, notes or photos. Tapping a widget opens Family Hub in Safari.
+      </p>
+      <div id="widgetStatus" style="font-size:12px; margin:4px 0 8px;">Open this section to check.</div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn btn-primary" id="widgetMakeKey" type="button" style="font-size:12px;">🔑 Make widget code</button>
+        <button class="btn btn-ghost" id="widgetCopyScript" type="button" style="font-size:12px;" disabled>📋 Copy widget script</button>
+        <button class="btn btn-ghost" id="widgetRevoke" type="button" style="font-size:12px; display:none;">Turn widgets off</button>
+      </div>
+      <div id="widgetCodeBox" hidden style="margin-top:8px;">
+        <p style="font-size:12px; line-height:1.5; margin:0 0 4px;"><strong>Your widget code (shown once).</strong> Paste it into the widget's setup in Scriptable. Anyone with it can read the summary above, so don't post it anywhere.</p>
+        <textarea id="widgetCode" readonly rows="3" style="width:100%; font-size:11px; font-family:ui-monospace,monospace;"></textarea>
+        <button class="btn btn-ghost" id="widgetCopyCode" type="button" style="font-size:12px; margin-top:4px;">📋 Copy widget code</button>
+      </div>
+      <div id="widgetMsg" style="font-size:12px; margin-top:6px; min-height:15px; color:var(--ink-soft);"></div>
+      <details style="margin-top:6px;">
+        <summary style="cursor:pointer; font-size:11.5px; color:var(--ink-soft);">How to set it up</summary>
+        <ol style="font-size:12px; color:var(--ink-soft); line-height:1.6; margin:6px 0 0; padding-left:18px;">
+          <li>Once per family: run the widget SQL below in the Supabase SQL editor.</li>
+          <li>Tap <strong>Make widget code</strong> and copy it.</li>
+          <li>On each iPhone: install <strong>Scriptable</strong> from the App Store. Tap <strong>Copy widget script</strong>, open Scriptable, tap <strong>+</strong>, paste, and name it <strong>Family Hub</strong>.</li>
+          <li>Tap the script to run it once: paste the widget code and pick a photo for each widget.</li>
+          <li>Long-press the home screen, tap <strong>Edit</strong>, then <strong>Add Widget</strong>, and pick <strong>Scriptable</strong>. Choose the size, add it, long-press it, tap <strong>Edit Widget</strong>, set Script to <strong>Family Hub</strong> and Parameter to <code>todos</code>.</li>
+        </ol>
+      </details>
+      <details style="margin-top:6px;">
+        <summary style="cursor:pointer; font-size:11.5px; color:var(--ink-soft);">Widget SQL (run once per family)</summary>
+        <button class="btn btn-ghost" id="widgetCopySql" type="button" style="font-size:12px; margin-top:6px;">📋 Copy widget SQL</button>
+        <pre style="font-size:11px; line-height:1.5; overflow:auto; background:rgba(0,0,0,0.05); padding:8px 10px; border-radius:8px; margin:6px 0 0;">${escapeHtml(WIDGET_SETUP_SQL)}</pre>
+      </details>
+    </details>`;
+}
+
+/* Builds the one-paste widget code: FHW1- + base64url(JSON {u, k, w}).
+   u/k come from cloudProject() (this device's project and public key). */
+function widgetCodeFor(widgetKey){
+  const { url, key } = cloudProject();
+  const json = JSON.stringify({ u: url, k: key, w: widgetKey });
+  const b64 = btoa(unescape(encodeURIComponent(json))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return WIDGET_CODE_PREFIX + b64;
+}
+
+function attachWidgetHandlers(){
+  const details = document.getElementById('widgetDetails');
+  if(!details) return;   // not signed in: the panel isn't drawn
+  const statusEl = document.getElementById('widgetStatus');
+  const msgEl = document.getElementById('widgetMsg');
+  const makeBtn = document.getElementById('widgetMakeKey');
+  const revokeBtn = document.getElementById('widgetRevoke');
+  const scriptBtn = document.getElementById('widgetCopyScript');
+  const codeBox = document.getElementById('widgetCodeBox');
+  const codeEl = document.getElementById('widgetCode');
+  const msg = (text, bad)=>{ msgEl.style.color = bad ? 'var(--danger)' : 'var(--ink-soft)'; msgEl.textContent = text; };
+  // .btn sets its own display, which beats the hidden attribute, so buttons are shown/hidden through style.
+  const showRevoke = on => { revokeBtn.style.display = on ? '' : 'none'; };
+  const revokeShown = () => revokeBtn.style.display !== 'none';
+  const when = iso => iso ? new Date(iso).toLocaleString(undefined, {month:'short', day:'numeric', hour:'numeric', minute:'2-digit'}) : 'never';
+  let scriptText = '';   // fetched ahead of the tap: iPhone Safari only lets a tap copy text that's ready right then
+
+  /* Copy inside the tap itself. Falls back to selecting the text so the
+     person can copy it by hand if the browser refuses. */
+  const copyNow = async (text, label, selectEl)=>{
+    try{ await navigator.clipboard.writeText(text); msg(label + ' copied.'); }
+    catch(err){
+      console.warn('[widgets] clipboard refused', err);
+      if(selectEl){ selectEl.focus(); selectEl.select(); }
+      msg('Your browser blocked copying. Select the text and copy it by hand.', true);
+    }
+  };
+
+  async function refreshStatus(){
+    statusEl.textContent = 'Checking…';
+    try{
+      const s = await cloudSync._rpc('fh_widget_key_status', {});
+      if(s && s.active){
+        statusEl.innerHTML = `✅ Widgets are on. Code made ${escapeHtml(when(s.created_at))}; a widget last read it ${escapeHtml(when(s.last_used_at))}; summary last sent ${escapeHtml(when(s.summary_at))}.`;
+        makeBtn.textContent = '🔑 Make a new widget code';
+        showRevoke(true);
+      }else{
+        statusEl.textContent = 'Widgets are off. Make a widget code to turn them on.';
+        makeBtn.textContent = '🔑 Make widget code';
+        showRevoke(false);
+      }
+    }catch(err){
+      const m = String(err && err.message || err);
+      statusEl.textContent = /setup SQL hasn.t run/i.test(m)
+        ? 'The widget SQL hasn\'t been run on this project yet. Open "Widget SQL" below, copy it, and run it in Supabase.'
+        : 'Couldn\'t check: ' + m;
+      console.warn('[widgets] status check failed', m);
+    }
+  }
+
+  // Fetch status and the script text only when someone opens the section.
+  details.addEventListener('toggle', ()=>{
+    if(!details.open) return;
+    refreshStatus();
+    if(!scriptText){
+      fetch(WIDGET_SCRIPT_PATH, { cache: 'no-store' })
+        .then(r=>{ if(!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+        .then(t=>{ scriptText = t; scriptBtn.disabled = false; })
+        .catch(err=>{ console.warn('[widgets] script fetch failed', err); msg('Couldn\'t load the widget script. Check the connection and reopen this section.', true); });
+    }
+  });
+
+  makeBtn.onclick = async ()=>{
+    if(revokeShown() &&
+       !confirm('Make a new widget code?\n\nThe old code stops working. Every phone with a widget will need the new code pasted in.')) return;
+    makeBtn.disabled = true;
+    try{
+      const widgetKey = await cloudSync._rpc('fh_widget_key_create', {});
+      if(typeof widgetKey !== 'string' || !/^fhw_[0-9a-f]{64}$/.test(widgetKey)) throw new Error('The database sent back an unexpected widget key.');
+      codeEl.value = widgetCodeFor(widgetKey);
+      codeBox.hidden = false;
+      // Send a summary now so the widget has something to show on its first run.
+      widgetFeed.reset();
+      const sent = await widgetFeed.publish(true);
+      msg(sent === 'stored' ? 'Widget code made and the first summary sent.' : 'Widget code made. The summary will be sent with the next change.', sent !== 'stored' && sent !== 'skipped');
+      console.info('[widgets] key created; first publish:', sent);
+      await refreshStatus();
+    }catch(err){
+      console.warn('[widgets] key create failed', err);
+      msg('Couldn\'t make a widget code: ' + (err && err.message || err), true);
+    }finally{ makeBtn.disabled = false; }
+  };
+
+  revokeBtn.onclick = async ()=>{
+    if(!confirm('Turn widgets off?\n\nThe widget code stops working on every phone and the summary is deleted. You can make a new code any time.')) return;
+    revokeBtn.disabled = true;
+    try{
+      await cloudSync._rpc('fh_widget_key_revoke', {});
+      widgetFeed.reset();
+      codeBox.hidden = true; codeEl.value = '';
+      msg('Widgets turned off.');
+      await refreshStatus();
+    }catch(err){
+      console.warn('[widgets] revoke failed', err);
+      msg('Couldn\'t turn widgets off: ' + (err && err.message || err), true);
+    }finally{ revokeBtn.disabled = false; }
+  };
+
+  scriptBtn.onclick = ()=>{ if(scriptText) copyNow(scriptText, 'Widget script'); };
+  document.getElementById('widgetCopyCode').onclick = ()=>copyNow(codeEl.value, 'Widget code', codeEl);
+  document.getElementById('widgetCopySql').onclick = ()=>copyNow(WIDGET_SETUP_SQL, 'Widget SQL (paste it into the Supabase SQL editor and press Run)');
+}
+
 function attachAccountHandlers(setMsg){
+  attachWidgetHandlers();
   const memberMsg = (text, ok)=>{
     const el = document.getElementById('memberMsg');
     if(el){ el.style.color = ok === false ? 'var(--danger)' : 'var(--good)'; el.textContent = text; }
