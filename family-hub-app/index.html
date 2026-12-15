@@ -551,10 +551,30 @@
   .rc-none{margin:0; font-size:12px; color:var(--ink-soft);}
   .recipe-card .recipe-src{display:inline-block; margin-top:8px; font-size:12px; color:var(--ink-soft);}
   .recipe-add{margin:0 0 12px;}
+  /* Recipe photos load after the list draws (recipePhotos.hydrate): a grey box holds the place. */
+  .recipe-card img[data-photoid]:not([src]){background:var(--line);}
+  .recipe-card .rc-photo[data-photoid]:not([src]){width:100%; height:180px;}
+  .recipe-card .rc-thumb.photo-missing{visibility:hidden;}
+  .recipe-card .rc-photo.photo-missing{display:none;}
+  .rc-photo-preview[data-photoid]:not([src]){display:block; width:100%; height:160px; background:var(--line); border-radius:8px;}
+  .recipe-inbox{border:1px dashed var(--line); border-radius:10px; padding:8px 10px; margin-bottom:12px; background:#fff;}
+  .rc-sync-note{font-size:12px; color:var(--ink-soft); margin:-4px 0 10px;}
+  .rc-shortcut{margin-top:12px; font-size:13px;}
+  .rc-shortcut > summary{cursor:pointer; font-weight:700;}
+  .rc-shortcut ol{padding-left:20px; line-height:1.5;}
+  .rc-shortcut .rc-copy{font-family:'JetBrains Mono', monospace; font-size:12px;}
   /* Recipe form: one row per ingredient, amount box then ingredient box. */
-  .rc-row{display:flex; gap:6px; align-items:center; margin-bottom:6px;}
-  .rc-row .rc-amt-in{flex:0 0 32%; min-width:0;}
-  .rc-row .rc-item-in{flex:1; min-width:0;}
+  /* Ingredient rows: Amount | Measurement | Ingredient | ✕ on one line, Notes
+     on a line under them (four boxes side by side don't fit a phone). */
+  .rc-row{display:grid; grid-template-columns:17% 27% minmax(0,1fr) 28px; gap:6px; align-items:center; margin-bottom:10px;}
+  .rc-row > *{min-width:0;}
+  .rc-row .rc-note-in{grid-column:1 / 4; font-size:13px; padding-top:6px; padding-bottom:6px;}
+  .rc-row select.rc-unit-in{width:100%;}
+  .rc-ings .rc-note{color:var(--ink-soft); font-size:12px;}
+  /* Column labels above the ingredient rows: same widths as the boxes below. */
+  .rc-row.rc-head{margin-bottom:2px; font-size:12px; font-weight:700; color:var(--ink-soft);}
+  .rc-row.rc-head .rc-amt-in, .rc-row.rc-head .rc-unit-in, .rc-row.rc-head .rc-item-in{padding-left:4px;}
+  .rc-row.rc-head{margin-bottom:2px;}
   .rc-opt{font-weight:400; color:var(--ink-soft);}
   .rc-photo-preview{display:block; max-width:100%; max-height:220px; border-radius:8px; margin-bottom:6px;}
   .ai-note{font-size:12px; color:var(--ink-soft); margin:0 0 10px;}
@@ -946,7 +966,7 @@ function defaultState(){
       {id:'r3', name:'Skip one cleaning job', cost:30}
     ],
     points: {},
-    meals: { plan:{}, recipes:[], pantry:[], grocery:[] },
+    meals: { plan:{}, recipes:[], pantry:[], grocery:[], inbox:[] },
     housekeeping: defaultHousekeeping(),
     habits: { items: [], log: {} },
     todos: {
@@ -1523,7 +1543,7 @@ function migrateState(s){
   if(typeof s.calDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s.calDate)) s.calDate = todayStr();
   /* Grocery items grew a category, quantity and note once the list started
      looking like Reminders. Older rows only had a name and a checkbox. */
-  if(!s.meals) s.meals = { plan:{}, recipes:[], pantry:[], grocery:[] };
+  if(!s.meals) s.meals = { plan:{}, recipes:[], pantry:[], grocery:[], inbox:[] };
   if(!Array.isArray(s.meals.grocery)) s.meals.grocery = [];
   s.meals.grocery.forEach((g,i)=>{
     if(!g.cat) g.cat = guessGroceryCat(g.name);
@@ -1540,6 +1560,10 @@ function migrateState(s){
   s.meals.recipes = s.meals.recipes
     .filter(r=>r && typeof r.name === 'string' && r.name.trim())
     .map(normalizeRecipe);
+  /* Recipe links shared from the iPhone Share sheet, waiting to be imported
+     (family_hub_add kind 'recipe-link' writes them). Board data, so synced. */
+  if(!Array.isArray(s.meals.inbox)) s.meals.inbox = [];
+  s.meals.inbox = s.meals.inbox.map(normalizeInboxLink).filter(Boolean);
   /* Events moved from a single personId to a personIds list. An empty list means
      the event belongs to the whole family (the catch-all calendar). */
   (s.events||[]).forEach(e=>{
@@ -1679,7 +1703,12 @@ const SYNC_SHAPE = {
     { path:'people',             noun:'person' },
     { path:'events',             noun:'event' },
     { path:'rewards',            noun:'reward' },
-    { path:'meals.recipes',      noun:'recipe' },
+    /* Recipes move to the family_hub_meals table (MEALS TABLE SYNC). Until
+       this device has confirmed that table works for its family, they keep
+       syncing through the board exactly as before; `off` then takes them out
+       of stamping and merging, and boardOf() out of the board. */
+    { path:'meals.recipes',      noun:'recipe', off: ()=>typeof mealsSync !== 'undefined' && mealsSync.tableReady() },
+    { path:'meals.inbox',        noun:'shared recipe link' },
     { path:'meals.pantry',       noun:'pantry item' },
     { path:'meals.grocery',      noun:'grocery item' },
     { path:'habits.items',       noun:'habit' },
@@ -1794,6 +1823,7 @@ function stampBoard(board, base, nowMs, who){
   const found = [];                                  // {path, noun, op, name, quiet}
 
   for(const spec of SYNC_SHAPE.lists){
+    if(spec.off && spec.off()) continue;             // synced somewhere else now (see SYNC_SHAPE)
     if(spec.append) continue;                        // logs are add-only; nothing to diff
     const curArr = synGet(board, spec.path);
     if(!Array.isArray(curArr)) continue;
@@ -1973,6 +2003,7 @@ function mergeBoards(mine, theirs){
   }
 
   for(const spec of SYNC_SHAPE.lists){
+    if(spec.off && spec.off()) continue;             // synced somewhere else now (see SYNC_SHAPE): `out` keeps this device's copy
     const a = synGet(out, spec.path), b = synGet(theirs, spec.path);
     if(!Array.isArray(a) && !Array.isArray(b)) continue;
 
@@ -2277,6 +2308,17 @@ function cloudSqlEditorUrl(url){
 function boardOf(src){
   const copy = {};
   Object.keys(src || {}).forEach(k=>{ if(!PERSONAL_KEYS.includes(k)) copy[k] = src[k]; });
+  /* Recipes sync through their own table (MEALS TABLE SYNC), so they are left
+     out of the board -- but only once this device has confirmed the table
+     works for its family. Until then (the setup SQL not run yet, or offline
+     since this version arrived) the board keeps carrying them, so no device
+     is left without recipes. Shallow copy of `meals`: state itself keeps its
+     recipes, which are this device's working copy. */
+  const tableReady = typeof mealsSync !== 'undefined' && mealsSync.tableReady();
+  if(tableReady && copy.meals && typeof copy.meals === 'object' && 'recipes' in copy.meals){
+    const { recipes, ...rest } = copy.meals;
+    copy.meals = rest;
+  }
   return copy;
 }
 function cloudPayload(){ return JSON.stringify(boardOf(state)); }
@@ -2668,6 +2710,12 @@ const cloudSync = {
      mergeBoards works through the board item by item instead, taking the newer
      timestamp for each, so both people's edits survive. */
   applyRemote(remote){
+    /* Once this device uses the recipes table, recipes on a board (written by
+       a device still on the older version) are ignored, and taken off
+       `remote` itself: pull() keeps `remote` as the agreed copy, and leaving
+       them on would make every pull look like a change and push every time.
+       Before that, the board merge below carries recipes as it always has. */
+    if(mealsSync.tableReady()) takeBoardRecipes(remote);
     const keep = {};
     PERSONAL_KEYS.forEach(k=>{ if(state && state[k] !== undefined) keep[k] = state[k]; });
     const merged = migrateState(mergeBoards(migrateState(state || {}), migrateState(remote)));
@@ -2686,6 +2734,7 @@ const cloudSync = {
   /* 'applied' — took a newer copy · 'current' — already up to date · 'empty' — no row yet */
   async pull(force){
     if(!this.isOn()) return 'empty';
+    mealsSync.kick();   // recipes table: fire-and-forget, throttled to one check per 30 s
     if(!force){
       const meta = await this.fetchMeta();
       if(!meta) return 'empty';
@@ -6509,25 +6558,36 @@ function renderMealPlan(){
 /* Each recipe is a collapsed card (photo thumbnail + name); opening it shows
    the recipe in the family's format: ingredients (amount + ingredient),
    instructions, and the recipe memory when there is one. Every value is
-   escaped; the photo is only ever a data:image URL (normalizeRecipe checks it)
-   and the source link is re-checked by safeHttpUrl() here. */
+   escaped. A photo is drawn as <img data-photoid> with no picture; the bind
+   step calls recipePhotos.hydrate(), which loads pictures as they come into
+   view. An older recipe still holding its photo shows it directly (a
+   data:image URL; normalizeRecipe checks it). The source link is re-checked
+   by safeHttpUrl() here. */
+/* Recipe cards the family has open. render() rebuilds the list from scratch,
+   and it runs whenever a recipe arrives from another device; without this,
+   an open card would snap shut mid-read. Cleared when the page reloads. */
+const openRecipeCards = new Set();
+
 function renderRecipes(){
+  const photoImg = (r, cls, alt)=> r.photoId ? `<img class="${cls}" data-photoid="${escapeHtml(r.photoId)}" alt="${alt}">`
+                                  : r.photo   ? `<img class="${cls}" src="${escapeHtml(r.photo)}" alt="${alt}">`
+                                  : '';
   const cards = state.meals.recipes.map(r=>{
     const src = safeHttpUrl(r.source);
     const rows = r.ingredients || [];
     const steps = recipeSteps(r.instructions);
     return `
-    <details class="recipe-card">
+    <details class="recipe-card" data-recipecard="${escapeHtml(r.id)}"${openRecipeCards.has(r.id) ? ' open' : ''}>
       <summary>
-        ${r.photo ? `<img class="rc-thumb" src="${escapeHtml(r.photo)}" alt="">` : ''}
+        ${photoImg(r, 'rc-thumb', '')}
         <span class="rc-name">${escapeHtml(r.name)}</span>
         <span class="rc-count">${rows.length} ingredient${rows.length===1?'':'s'}</span>
       </summary>
       <div class="rc-body">
-        ${r.photo ? `<img class="rc-photo" src="${escapeHtml(r.photo)}" alt="Photo of the ${escapeHtml(r.name)} recipe">` : ''}
+        ${photoImg(r, 'rc-photo', `Photo of the ${escapeHtml(r.name)} recipe`)}
         <div class="rc-label">Ingredients</div>
         ${rows.length
-          ? `<ul class="rc-ings">${rows.map(x=>`<li>${x.amount ? `<span class="rc-amt">${escapeHtml(x.amount)}</span> ` : ''}${escapeHtml(x.item)}</li>`).join('')}</ul>`
+          ? `<ul class="rc-ings">${rows.map(x=>{ const m = ingredientQuantity(x); return `<li>${m ? `<span class="rc-amt">${escapeHtml(m)}</span> ` : ''}${escapeHtml(x.item)}${x.note ? ` <span class="rc-note">— ${escapeHtml(x.note)}</span>` : ''}</li>`; }).join('')}</ul>`
           : `<p class="rc-none">No ingredients added yet.</p>`}
         <div class="rc-label">Instructions</div>
         ${steps.length
@@ -6542,12 +6602,31 @@ function renderRecipes(){
       </div>
     </details>`;
   }).join('') || `<div class="empty">No recipes saved yet 📖</div>`;
+  // Links shared from the iPhone Share sheet, waiting to be imported.
+  const inbox = state.meals.inbox || [];
+  const inboxHtml = inbox.length ? `
+    <div class="recipe-inbox">
+      <div class="rc-label">📥 Shared to Family Hub (${inbox.length})</div>
+      ${inbox.map(x=>{
+        const u = safeHttpUrl(x.url);
+        const label = x.title || (u ? u.hostname.replace(/^www\./,'') + (u.pathname.length > 1 ? u.pathname : '') : x.url);
+        return `<div class="list-row">
+          <span class="txt">${escapeHtml(label.slice(0, 90))}</span>
+          <button class="btn btn-primary" style="font-size:12px; padding:5px 10px;" data-inboximport="${escapeHtml(x.id)}">Import</button>
+          <button class="row-x" data-inboxdel="${escapeHtml(x.id)}" title="Dismiss this link" aria-label="Dismiss this link">✕</button>
+        </div>`;
+      }).join('')}
+    </div>` : '';
+  const waiting = Object.keys(mealsSync.outbox()).length;
   return `
     <div class="meal-tools recipe-add">
       <button class="btn btn-mustard" data-recipeadd="manual">✍️ Type a recipe</button>
       <button class="btn btn-ghost" data-recipeadd="photo">📷 From a photo</button>
+      <button class="btn btn-ghost" data-recipeadd="paste">📋 Paste text</button>
       <button class="btn btn-ghost" data-recipeadd="web">🔗 From a website</button>
     </div>
+    ${waiting ? `<p class="rc-sync-note">${waiting} recipe change${waiting === 1 ? '' : 's'} waiting to sync. They go up when this device is online.</p>` : ''}
+    ${inboxHtml}
     ${cards}`;
 }
 function renderPantry(){
@@ -6743,12 +6822,12 @@ function groceryFromMealPlan(){
   let added = 0;
   state.meals.recipes.forEach(r=>{
     if(!wanted.has((r.name||'').trim().toLowerCase())) return;
-    // Each ingredient row becomes one grocery item, with its amount as the quantity.
+    // Each ingredient row becomes one grocery item; amount + measurement is the quantity.
     (r.ingredients||[]).forEach(row=>{
       const key = row.item.toLowerCase();
       if(existing.has(key)) return;
       existing.add(key);
-      addGroceryItem(row.item, row.amount);
+      addGroceryItem(row.item, ingredientQuantity(row), row.note || '');
       added++;
     });
   });
@@ -6761,26 +6840,95 @@ function groceryFromMealPlan(){
    Three ways in, one format out:
      Type a recipe    -> the recipe form, blank.
      From a photo     -> the same form, starting with "Take a photo" or
-                         "Choose from library". The photo is kept on the card
-                         and the family types the rest; nothing reads the photo.
+                         "Choose from library" (screenshots included). "Read
+                         the text" fills the form from the photo on the device.
+     Paste text       -> text copied with iPhone Live Text (or from anywhere),
+                         sorted into the form by parseRecipeText().
      From a website   -> paste a recipe page's address. The recipe-import
                          Supabase Edge Function (supabase/functions/recipe-import)
                          copies the recipe the page publishes, and the form
                          opens filled in, to check before saving.
-   Every recipe has this shape, and normalizeRecipe() enforces it each time the
-   board loads, so a recipe can't exist in any other form:
-     { id, name, ingredients: [{ amount, item }], instructions,
-       memory?, photo?, source? }
+     Share sheet      -> an iPhone Shortcut adds the page's address to
+                         meals.inbox (family_hub_add kind 'recipe-link'); the
+                         tab offers it under "Shared to Family Hub" to import.
+   Every recipe has this shape, and normalizeRecipe() enforces it each time
+   recipes load, so a recipe can't exist in any other form:
+     { id, name, ingredients: [{ amount, unit, item }], instructions,
+       memory?, photoId?, source? }
+   (photo? -- the photo itself -- only on copies saved by the older version,
+   until recipePhotos.migrateInline() moves it out.) Recipes are stored in the
+   family_hub_meals table, not the board: see RECIPE PHOTOS + MEALS TABLE SYNC.
 
    Depends on: uid(), escapeHtml(), openModal()/closeModal(), toast(),
-   downscaleToDataUrl() (photos), saveState()/render(), and for website import
+   downscaleToDataUrl() (photos), saveState()/render(), mealsSync and
+   recipePhotos (storage, below), and for website import
    cloudProject(), cloudConfig(), cloudSync.account, auth.accessToken(), and
    dailyLog.event() (failure log). */
 
 const RECIPE_IMPORT_FN = 'recipe-import';
 const RECIPE_PHOTO_DIM = 1000;        // longest side in px: recipe-card text stays readable
 const RECIPE_PHOTO_QUALITY = 0.6;     // JPEG quality; roughly 60-120 KB per photo
-const RECIPE_BOARD_LIMIT = 4_000_000; // characters; saveState() already warns at 4.5M
+/* The Measurement dropdown, grouped as shown. Must match the
+   family_hub_measurements rows in CLOUD_SETUP_SQL: the database refuses any
+   other code. Both are written from one list (units follow the kitchen
+   conversion charts Mark supplied; ts and Ts are teaspoon and tablespoon).
+   plural: the word used on recipe cards above 1 ("2 cups"); null keeps the code. */
+const RECIPE_MEASUREMENTS = [
+  { code: "mL", label: "mL (milliliter)", group: "Metric", plural: null },
+  { code: "cL", label: "cL (centiliter)", group: "Metric", plural: null },
+  { code: "dL", label: "dL (deciliter)", group: "Metric", plural: null },
+  { code: "L", label: "L (liter)", group: "Metric", plural: null },
+  { code: "mg", label: "mg (milligram)", group: "Metric", plural: null },
+  { code: "g", label: "g (gram)", group: "Metric", plural: null },
+  { code: "kg", label: "kg (kilogram)", group: "Metric", plural: null },
+  { code: "ts", label: "ts (teaspoon, tsp)", group: "US / imperial", plural: null },
+  { code: "Ts", label: "Ts (tablespoon, tbsp)", group: "US / imperial", plural: null },
+  { code: "dsp", label: "dsp (dessertspoon)", group: "US / imperial", plural: null },
+  { code: "cup", label: "cup (C)", group: "US / imperial", plural: "cups" },
+  { code: "fl oz", label: "fl oz (fluid ounce)", group: "US / imperial", plural: null },
+  { code: "oz", label: "oz (ounce)", group: "US / imperial", plural: null },
+  { code: "lb", label: "lb (pound)", group: "US / imperial", plural: null },
+  { code: "pt", label: "pt (pint)", group: "US / imperial", plural: null },
+  { code: "qt", label: "qt (quart)", group: "US / imperial", plural: null },
+  { code: "gal", label: "gal (gallon)", group: "US / imperial", plural: null },
+  { code: "pinch", label: "pinch (1/16 ts)", group: "Small amounts", plural: "pinches" },
+  { code: "dash", label: "dash (1/8 ts)", group: "Small amounts", plural: "dashes" },
+  { code: "drop", label: "drop", group: "Small amounts", plural: "drops" },
+  { code: "shake", label: "shake (salt or pepper shaker)", group: "Small amounts", plural: "shakes" },
+  { code: "spin", label: "spin (salt or pepper grinder)", group: "Small amounts", plural: "spins" },
+  { code: "to taste", label: "to taste", group: "Small amounts", plural: null },
+  { code: "clove", label: "clove", group: "Kitchen counts", plural: "cloves" },
+  { code: "slice", label: "slice", group: "Kitchen counts", plural: "slices" },
+  { code: "piece", label: "piece", group: "Kitchen counts", plural: "pieces" },
+  { code: "stick", label: "stick", group: "Kitchen counts", plural: "sticks" },
+  { code: "knob", label: "knob", group: "Kitchen counts", plural: "knobs" },
+  { code: "rasher", label: "rasher", group: "Kitchen counts", plural: "rashers" },
+  { code: "fillet", label: "fillet", group: "Kitchen counts", plural: "fillets" },
+  { code: "handful", label: "handful", group: "Kitchen counts", plural: "handfuls" },
+  { code: "bunch", label: "bunch", group: "Kitchen counts", plural: "bunches" },
+  { code: "head", label: "head", group: "Kitchen counts", plural: "heads" },
+  { code: "sprig", label: "sprig", group: "Kitchen counts", plural: "sprigs" },
+  { code: "stalk", label: "stalk", group: "Kitchen counts", plural: "stalks" },
+  { code: "ear", label: "ear", group: "Kitchen counts", plural: "ears" },
+  { code: "mug", label: "mug", group: "Kitchen counts", plural: "mugs" },
+  { code: "glass", label: "glass", group: "Kitchen counts", plural: "glasses" },
+  { code: "can", label: "can", group: "Packages", plural: "cans" },
+  { code: "tin", label: "tin", group: "Packages", plural: "tins" },
+  { code: "jar", label: "jar", group: "Packages", plural: "jars" },
+  { code: "bottle", label: "bottle", group: "Packages", plural: "bottles" },
+  { code: "carton", label: "carton", group: "Packages", plural: "cartons" },
+  { code: "package", label: "package", group: "Packages", plural: "packages" },
+  { code: "packet", label: "packet", group: "Packages", plural: "packets" },
+  { code: "sachet", label: "sachet", group: "Packages", plural: "sachets" },
+  { code: "bag", label: "bag", group: "Packages", plural: "bags" },
+  { code: "box", label: "box", group: "Packages", plural: "boxes" },
+  { code: "container", label: "container", group: "Packages", plural: "containers" },
+  { code: "envelope", label: "envelope", group: "Packages", plural: "envelopes" },
+  { code: "punnet", label: "punnet", group: "Packages", plural: "punnets" },
+  { code: "cm", label: "cm (centimeter)", group: "Length", plural: null },
+  { code: "mm", label: "mm (millimeter)", group: "Length", plural: null },
+  { code: "inch", label: "inch", group: "Length", plural: "inches" }
+];
 let recipeImportBusy = false;         // one import at a time
 
 /* ---- Reading a recipe photo (OCR) ----
@@ -6884,30 +7032,241 @@ function safeHttpUrl(raw){
   }catch(e){ return null; }
 }
 
-/* Splits one ingredient line into { amount, item }:
-     "1 (15 oz) can black beans" -> "1 (15 oz) can" + "black beans"
-     "1 1/2 cups milk"           -> "1 1/2 cups"    + "milk"
-     "Salt and pepper to taste"  -> ""              + "Salt and pepper to taste"
-   The amount is the leading number (1, 1.5, 1 1/2, ½, 2-3), an optional "(…)"
-   note, and an optional unit word. It's a best guess; the form shows both
-   boxes so the family can fix it. The pattern is built inside the function
-   because this runs while saved data loads, possibly before later script lines. */
-function splitIngredientLine(line){
-  const text = String(line || '').replace(/\s+/g, ' ').trim();
+/* Ingredient rows have four parts, shown as columns in the recipe form and
+   stored as columns of family_hub_meal_ingredients:
+     amount   numbers only: 2, 1.5, 1/2, 1 1/2, ½, 1½, 2-3 (a range)
+     unit     one code from RECIPE_MEASUREMENTS (the Measurement dropdown), or
+              '' for none ("2 large eggs"). The database refuses anything else.
+     item     the ingredient: a food, or a tool such as "baking dish"
+     note     anything else worth knowing (free text, optional)
+   splitIngredientLine() splits a pasted line. Measurement details that aren't
+   on the list go to the note, so nothing is lost:
+     "500g cooked chickpeas"        -> 500  | g     | cooked chickpeas | 
+     "1 1/2 cups milk", "1 1/2 C"   -> 1 1/2| cup   | milk             | 
+     "2 tbsp olive oil", "2 T oil"  -> 2    | Ts    | olive oil        | 
+     "1 tsp salt", "1 t salt"       -> 1    | ts    | salt             | 
+     "1 x 400g tin chopped tomatoes"-> 1    | tin   | chopped tomatoes | 400g
+     "1 (15 oz) can black beans"    -> 1    | can   | black beans      | 15 oz
+     "200g/7oz plain flour"         -> 200  | g     | plain flour      | 7oz
+     "1 heaped tsp za'atar"         -> 1    | ts    | za'atar          | heaped
+     "a pinch of salt"              -> 1    | pinch | salt             | 
+     "2 large eggs"                 -> 2    |       | large eggs       | 
+     "Salt and pepper to taste"     ->      |       | Salt and pepper to taste |
+   It's a best guess; the form shows all three so the family can fix it. The
+   patterns are built on first use, not at load, because this runs while
+   saved data loads, possibly before later script lines. */
+function ingredientPatterns(){
+  if(ingredientPatterns.cache) return ingredientPatterns.cache;
+  const frac = '[½⅓⅔¼¾⅕⅛⅜⅝⅞]';
   // Longest forms first: the regex takes the first alternative that fits, so a
   // plain "1" listed first would leave "/2" of "1/2 tsp salt" on the ingredient.
-  const num = '(?:\\d+\\s+\\d+\\/\\d+|\\d+\\/\\d+|\\d+(?:[.,]\\d+)?|[½⅓⅔¼¾⅕⅛⅜⅝⅞])(?:\\s*[½⅓⅔¼¾⅕⅛⅜⅝⅞])?';
-  const unit = 'cups?|c\\.|tablespoons?|tbsps?\\.?|tbs\\.?|tbl\\.?|teaspoons?|tsps?\\.?|fl\\.?\\s?oz\\.?|ounces?|oz\\.?' +
-    '|pounds?|lbs?\\.?|grams?|g|kilograms?|kg|milliliters?|millilitres?|ml|liters?|litres?|quarts?|qts?\\.?' +
-    '|pints?|pts?\\.?|gallons?|pinch(?:es)?|dash(?:es)?|cloves?|cans?|jars?|packages?|pkgs?\\.?|packets?' +
-    '|sticks?|slices?|bunch(?:es)?|heads?|sprigs?|handfuls?|bottles?|bags?|boxes?|containers?|envelopes?' +
-    '|pieces?|fillets?|stalks?|ears?|drops?';
-  // A unit follows a space or a hyphen ("12-ounce package pasta").
-  const re = new RegExp(`^(${num}(?:\\s*(?:-|–|to)\\s*${num})?(?:\\s*\\([^)]*\\))?(?:(?:\\s+|-)(?:${unit})(?=[\\s,]|$))?)\\s*(?:of\\s+)?(.*)$`, 'i');
-  const m = text.match(re);
-  if(!m || !m[2]) return { amount: '', item: text };
-  return { amount: m[1].trim(), item: m[2].trim() };
+  const num = `(?:\\d+\\s+\\d+\\/\\d+|\\d+\\/\\d+|\\d+(?:[.,]\\d+)?|${frac})(?:\\s*${frac})?`;
+  // Every word here maps to a RECIPE_MEASUREMENTS code in measurementCode().
+  const unit = 'cups?|c\\.?|tablespoons?|tbsps?\\.?|tbs\\.?|tbl\\.?|teaspoons?|tsps?\\.?|ts|t\\.?|dessertspoons?|dsp\\.?' +
+    '|fl\\.?\\s?oz\\.?|fluid\\s+ounces?|ounces?|oz\\.?|pounds?|lbs?\\.?|grams?|g|kilograms?|kgs?|milligrams?|mg' +
+    '|milliliters?|millilitres?|mls?|centiliters?|centilitres?|cl|deciliters?|decilitres?|dl|liters?|litres?|l' +
+    '|quarts?|qts?\\.?|pints?|pts?\\.?|gallons?|gal\\.?|mugs?|glass(?:es)?' +
+    '|pinch(?:es)?|dash(?:es)?|drops?|shakes?|spins?|knobs?|handfuls?|sprigs?|bunch(?:es)?|heads?|cloves?|stalks?|sticks?' +
+    '|slices?|rashers?|pieces?|fillets?|ears?|cans?|tins?|jars?|bottles?|cartons?|packages?|pkgs?\\.?' +
+    '|packets?|sachets?|punnets?|bags?|boxes?|containers?|envelopes?|cm|mm|inch(?:es)?';
+  const size = 'heaped|heaping|level|rounded|scant|generous|good|large|medium|small|big';
+  // One unit: touching the number, after a space, or after a hyphen ("12-ounce").
+  // It must end the word, so "2 garlic" never reads as "2 g" + "arlic".
+  const unitPart = `(?:\\s*|-)(?:(?:${size})\\s+)?(?:${unit})(?=[\\s,/)]|$)`;
+  const qty = `${num}(?:\\s*(?:-|–|to)\\s*${num})?`;
+  ingredientPatterns.cache = {
+    // Groups: 1 amount, 2 pack size after "x", 3 "(…)" note, 4 units, 5 "/second measure", 6 the rest.
+    withNumber: new RegExp(`^(${qty})(?:\\s*[x×]\\s*(${num}))?(\\s*\\([^)]*\\))?((?:${unitPart}){0,2})(\\s*\\/\\s*${num}(?:${unitPart})?)?\\s*(?:of\\s+)?(.*)$`, 'i'),
+    // Groups: 1 the unit (with any size word), 2 the rest.
+    withWord: new RegExp(`^(?:a|an|one)\\s+((?:(?:${size})\\s+)?(?:${unit}))(?=[\\s,]|$)\\s*(?:of\\s+)?(.*)$`, 'i'),
+    // One unit at a time, for taking group 4 apart: 1 size word, 2 the unit.
+    eachUnit: new RegExp(`(?:\\s*|-)(?:(${size})\\s+)?(${unit})(?=[\\s,/)]|$)`, 'gi'),
+    // Measurement words on their own ("heaped tbsp"): 1 size word, 2 the unit, 3 the rest.
+    unitWords: new RegExp(`^(?:(${size})\\s+)?(${unit})(?=[\\s,/)]|$)\\s*(.*)$`, 'i'),
+    numericOnly: new RegExp(`^${qty}$`, 'i')
+  };
+  return ingredientPatterns.cache;
 }
+
+/* The RECIPE_MEASUREMENTS code for a unit word as written, or '' when it
+   isn't one. Case matters only where cooks use it: T, Ts and Tbs are
+   tablespoons; t and ts are teaspoons. */
+function measurementCode(word){
+  const raw = String(word || '').replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+  if(!raw) return '';
+  if(/^(T|Ts|TS|Tbs|TBS|TBSP|Tbsp)$/.test(raw)) return 'Ts';
+  if(/^(t|ts)$/.test(raw)) return 'ts';
+  const w = raw.toLowerCase();
+  const table = measurementCode.table || (measurementCode.table = (()=>{
+    const m = {};
+    const add = (code, words)=>words.split('|').forEach(x=>{ m[x] = code; });
+    add('ts', 'tsp|tsps|teaspoon|teaspoons');
+    add('Ts', 'tbsp|tbsps|tbs|tbl|tablespoon|tablespoons');
+    add('dsp', 'dsp|dessertspoon|dessertspoons');
+    add('mL', 'ml|mls|milliliter|milliliters|millilitre|millilitres');
+    add('cL', 'cl|centiliter|centiliters|centilitre|centilitres');
+    add('dL', 'dl|deciliter|deciliters|decilitre|decilitres');
+    add('L', 'l|liter|liters|litre|litres');
+    add('mg', 'mg|milligram|milligrams');
+    add('g', 'g|gram|grams');
+    add('kg', 'kg|kgs|kilogram|kilograms');
+    add('cup', 'c|cup|cups');
+    add('fl oz', 'fl oz|fl. oz|floz|fluid ounce|fluid ounces');
+    add('oz', 'oz|ounce|ounces');
+    add('lb', 'lb|lbs|pound|pounds');
+    add('pt', 'pint|pints|pt|pts');
+    add('qt', 'quart|quarts|qt|qts');
+    add('gal', 'gallon|gallons|gal');
+    add('inch', 'inch|inches');
+    add('package', 'package|packages|pkg|pkgs');
+    // The rest are the code, or the code + s / es.
+    RECIPE_MEASUREMENTS.forEach(x=>{ if(!m[x.code.toLowerCase()]) m[x.code.toLowerCase()] = x.code; if(x.plural) m[x.plural.toLowerCase()] = x.code; });
+    return m;
+  })());
+  return table[w] || table[w.replace(/\s+/g, ' ')] || '';
+}
+
+/* The amount, cleaned to the one form the Amount column keeps: single spaces,
+   and a range written with a hyphen ("2 to 3", "2 – 3" -> "2-3"). */
+function cleanAmount(text){
+  return String(text || '').replace(/\s+/g, ' ').trim().replace(/\s*(?:–|-|\bto\b)\s*/gi, '-');
+}
+
+/** True when text is empty or numbers only, the only thing the Amount column may hold. */
+function isNumericAmount(text){
+  const t = String(text || '').trim();
+  return t === '' || ingredientPatterns().numericOnly.test(t);
+}
+
+/* Measurement words on their own ("heaped tbsp", "cups", "400g tin") ->
+   { unit: a code or '', extras: whatever didn't fit, for the brackets }. */
+function parseUnitWords(text){
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if(!t) return { unit: '', extras: '' };
+  const exact = measurementCode(t);
+  if(exact) return { unit: exact, extras: '' };
+  const m = t.match(ingredientPatterns().unitWords);
+  if(m){
+    const code = measurementCode(m[2]);
+    if(code) return { unit: code, extras: [m[1], m[3].replace(/^\/\s*/, '')].filter(Boolean).join(' ').trim() };   // "g/7oz": the 7oz is a detail
+  }
+  // "400g tin": a number inside the measurement is a pack size, so read it as
+  // "1 x 400g tin": the last unit is the measurement, "400g" the detail.
+  const s = splitMeasure(`1 x ${t}`);
+  if(s && s.unit && !s.rest) return { unit: s.unit, extras: s.extras };
+  return { unit: '', extras: t };
+}
+
+/* Splits text into { amount, unit (code), extras, rest }: the leading number,
+   the measurement code, other measurement details for the brackets, and what
+   is left. null when the text doesn't start with an amount. */
+function splitMeasure(text){
+  const re = ingredientPatterns();
+  const m = text.match(re.withNumber);
+  if(m){
+    const pack = m[2] || '';
+    const note = (m[3] || '').trim().replace(/^\(|\)$/g, '').trim();   // "(15 oz)" -> "15 oz"
+    const units = Array.from((m[4] || '').matchAll(new RegExp(re.eachUnit.source, 'gi'))).map(u=>({ size: u[1] || '', word: u[2] }));
+    const second = (m[5] || '').replace(/^\s*\/\s*/, '').trim();       // "/7oz" -> "7oz"
+    const extras = [];
+    let code = '';
+    if(units.length){
+      // A pack size ("x 400g", "(15 oz)") describes the container, so the last
+      // unit is the measurement and the rest are details. Otherwise the first
+      // unit is the measurement ("12-ounce package": oz, with "package" as a detail).
+      const main = (pack || note) ? units[units.length - 1] : units[0];
+      code = measurementCode(main.word);
+      if(pack) extras.push(pack + units.filter(u=>u !== main).map(u=>u.word).join(' '));
+      else units.filter(u=>u !== main).forEach(u=>extras.push(u.word));
+      units.forEach(u=>{ if(u.size) extras.unshift(u.size); });
+      if(!code) extras.push(main.word);
+    }else if(pack){
+      extras.push(`x ${pack}`);                                           // "2 x 400 chickpeas"
+    }
+    if(note) extras.push(note);
+    if(second) extras.push(second);
+    return { amount: cleanAmount(m[1]), unit: code, extras: extras.join(', ').trim(), rest: (m[6] || '').trim() };
+  }
+  const w = text.match(re.withWord);
+  if(w){
+    const p = parseUnitWords(w[1]);
+    return { amount: '1', unit: p.unit, extras: p.extras, rest: (w[2] || '').trim() };
+  }
+  return null;
+}
+
+/** Joins note parts with ", ", skipping empty ones. */
+function joinNote(){
+  return Array.from(arguments).map(x=>String(x || '').trim()).filter(Boolean).join(', ');
+}
+
+/** One pasted line -> { amount, unit, item, note }. A line that is only a measurement ("2 cups") stays whole on the ingredient side. */
+function splitIngredientLine(line){
+  const text = String(line || '').replace(/\s+/g, ' ').trim();
+  const s = splitMeasure(text);
+  if(!s || !s.rest) return { amount: '', unit: '', item: text, note: '' };
+  return { amount: s.amount, unit: s.unit, item: s.rest, note: s.extras };
+}
+
+/* Makes any { amount, unit, item, note } row obey the column rules, wherever
+   it came from: rows saved before the Measurement dropdown ("500 g" in
+   amount, "tbsp" or "heaped tsp" in unit), and words typed in the Amount box.
+   Words in Amount join the measurement; a measurement that isn't a code
+   becomes one where it can ("tbsp" -> Ts), and what's left goes to the front
+   of the note. Running it twice changes nothing more. */
+function normalizeIngredientRow(x){
+  let amount = String((x && x.amount) || '').replace(/\s+/g, ' ').trim();
+  let unitText = String((x && x.unit) || '').replace(/\s+/g, ' ').trim();
+  const item = String((x && x.item) || '').replace(/\s+/g, ' ').trim();
+  let note = String((x && x.note) || '').replace(/\s+/g, ' ').trim();
+  if(!isNumericAmount(amount)){
+    const s = splitMeasure(amount);
+    const words = s ? [s.unit || '', s.extras, s.rest].filter(Boolean).join(' ') : amount;
+    amount = s ? s.amount : '';
+    unitText = [words, unitText].filter(Boolean).join(' ');
+  }
+  amount = cleanAmount(amount);
+  let unit = '';
+  if(unitText){
+    const p = parseUnitWords(unitText);
+    unit = p.unit;
+    note = joinNote(p.extras, note);
+  }
+  return { amount: amount.slice(0, 30), unit, item: item.slice(0, 200), note: note.slice(0, 200) };
+}
+
+/* The <option>s for one row's Measurement dropdown: none, then the list in
+   its groups, with `selected` marked. A closed dropdown shows only the code
+   ("ts", "mL"), which fits the narrow column; the full label ("ts (teaspoon,
+   tsp)") is swapped in while the list is open (see measurementLabels). Labels
+   are fixed text from RECIPE_MEASUREMENTS, escaped all the same. */
+function measurementOptions(selected){
+  const groups = [];
+  RECIPE_MEASUREMENTS.forEach(m=>{
+    let g = groups.find(x=>x.name === m.group);
+    if(!g) groups.push(g = { name: m.group, items: [] });
+    g.items.push(m);
+  });
+  return `<option value=""${selected ? '' : ' selected'}>—</option>` + groups.map(g=>
+    `<optgroup label="${escapeHtml(g.name)}">${g.items.map(m=>`<option value="${escapeHtml(m.code)}" data-long="${escapeHtml(m.label)}"${m.code === selected ? ' selected' : ''}>${escapeHtml(m.code)}</option>`).join('')}</optgroup>`
+  ).join('');
+}
+
+/** Switches one Measurement dropdown between full labels (while picking) and codes (closed). */
+function measurementLabels(select, long){
+  select.querySelectorAll('option[data-long]').forEach(o=>{ o.textContent = long ? o.dataset.long : o.value; });
+}
+
+/* "2 cups", "1 cup", "500 g", "2 ts": the amount and measurement as read on a
+   recipe card or grocery list. Word measurements are plural above 1;
+   abbreviations never are. */
+function ingredientQuantity(row){
+  const m = RECIPE_MEASUREMENTS.find(x=>x.code === row.unit);
+  const one = /^(?:1|0?\.\d+|0|\d+\/\d+|[½⅓⅔¼¾⅕⅛⅜⅝⅞])$/.test(String(row.amount || '').trim()) || !row.amount;
+  const word = m ? ((m.plural && !one) ? m.plural : m.code) : '';
+  return [row.amount, word].filter(Boolean).join(' ');
+}
+
 
 /** Instructions are stored as text, one step per line; numbering typed by hand ("1.", "Step 2:") is dropped for display. */
 function recipeSteps(text){
@@ -6927,7 +7286,7 @@ function normalizeRecipe(r){
   };
   let rows;
   if(Array.isArray(r.ingredients)){
-    rows = r.ingredients.map(x=>({ amount: String((x && x.amount) || '').trim().slice(0, 60), item: String((x && x.item) || '').trim().slice(0, 200) }));
+    rows = r.ingredients.map(normalizeIngredientRow);   // amount numbers only; older "500 g" amounts split here
   }else{
     const text = String(r.ingredients || '');
     rows = (text.includes('\n') ? text.split('\n') : text.split(',')).map(splitIngredientLine);
@@ -6935,10 +7294,39 @@ function normalizeRecipe(r){
   out.ingredients = rows.filter(x=>x.item);
   out.instructions = typeof r.instructions === 'string' ? r.instructions.trim() : '';
   if(typeof r.memory === 'string' && r.memory.trim()) out.memory = r.memory.trim().slice(0, 1000);
-  if(typeof r.photo === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(r.photo)) out.photo = r.photo;
+  /* The photo: a photoId (the photo itself is in the photo store), or, only
+     on copies saved by the older version, the photo as a data URL, which
+     recipePhotos.migrateInline() moves out. Never both. */
+  if(isPhotoId(r.photoId)) out.photoId = r.photoId;
+  else if(typeof r.photo === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(r.photo)) out.photo = r.photo;
   const src = safeHttpUrl(r.source);
   if(src) out.source = src.href;
   return out;
+}
+
+/** True for a recipe photo id (a UUID, the format the photo table accepts). Pattern inline: this runs while saved data loads. */
+function isPhotoId(v){
+  return typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v);
+}
+
+/* A link waiting in meals.inbox: { id, url, title, addedAt }, plus the sync
+   engine's edit stamp (_u) when it has one. Anything else is dropped. */
+function normalizeInboxLink(x){
+  if(!x || typeof x !== 'object' || typeof x.id !== 'string' || !x.id) return null;
+  const u = safeHttpUrl(x.url);
+  if(!u) return null;
+  const out = { id: x.id.slice(0, 40), url: u.href, title: String(x.title || '').trim().slice(0, 120), addedAt: String(x.addedAt || '').slice(0, 30) };
+  if(x._u !== undefined && Number.isFinite(Number(x._u))) out._u = Number(x._u);
+  return out;
+}
+
+/* Removes meals.recipes from a board (one written by a device on the older
+   version) and returns them. */
+function takeBoardRecipes(board){
+  if(!board || !board.meals || typeof board.meals !== 'object' || !('recipes' in board.meals)) return [];
+  const list = Array.isArray(board.meals.recipes) ? board.meals.recipes : [];
+  delete board.meals.recipes;
+  return list;
 }
 
 /* Calls one of the family's Supabase Edge Functions and returns its `data`.
@@ -6977,23 +7365,585 @@ async function callFamilyFunction(fn, payload){
   return data.data;
 }
 
+/* =============== RECIPE PHOTOS + MEALS TABLE SYNC ===============
+   WHERE RECIPE DATA LIVES
+     family_hub_meals (Supabase)       one row per recipe: the family's copy
+     family_hub_photos (Supabase)      one row per recipe photo
+     state.meals.recipes               this device's working copy, saved with
+                                       the rest of the app; every screen reads it
+     IndexedDB 'family-hub-photos'     this device's photo cache, and where a
+                                       photo waits while offline
+   The board (one synced document) no longer carries recipes: boardOf() leaves
+   them out. It still carries the weekly plan, pantry, grocery list, and
+   meals.inbox (links shared from the iPhone Share sheet).
+
+   HOW A RECIPE TRAVELS -- mealsSync.run(), in this order:
+     1. Send the outbox. Every save or delete is written to the outbox
+        (localStorage) before it is sent, so it survives being offline or the
+        app closing. Sending before checking means the check in step 2
+        already includes this device's own edits. A recipe's photo is
+        uploaded before the recipe that points at it; the server refuses a
+        recipe whose photo it doesn't have.
+     2. Check for changes since the last check (one small call). A recipe
+        still waiting in the outbox is skipped: this device's edit is newer.
+     3. First check for a family: any recipe this device has that the table
+        has never seen goes into the outbox. That is the move from the board
+        to the table. It runs once per family per device. Until it has run
+        (setup SQL not run yet, or offline), recipes keep syncing through the
+        board as before; see SYNC_SHAPE and boardOf().
+     4. Photos: recipes saved by the older version hold their photo inside
+        them; those move to the photo store. Then the once-a-day cleanup.
+   Conflicts: the last save to reach the server wins, per recipe.
+   Family sync off: recipes and photos stay on this device only.
+
+   DEPENDS ON: cloudSync (mode(), account, _rpc()), cloudConfig(), deviceId(),
+   saveState(), saveLocalOnly(), render(), normalizeRecipe(), isPhotoId(),
+   synPrint(), downscaleToDataUrl(), dailyLog.event(); the Supabase functions
+   fh_meals / family_hub_meals (CLOUD_SETUP_SQL, "Recipes (the Meals table)");
+   IndexedDB (missing in some private-browsing modes: photos then need the
+   cloud to be reachable when the recipe is saved). */
+
+const PHOTO_DB_NAME = 'family-hub-photos';
+const PHOTO_STORE = 'photos';
+const PHOTO_BATCH = 12;                 // the server returns at most 12 photos per call
+const PHOTO_MEM_MAX = 60;               // photos held in memory for redraws: ~6 MB at most
+const PHOTO_MAX_CHARS = 700000;         // the server's limit on one photo
+const PHOTO_PRUNE_KEY = 'family-hub-photo-prune-at';
+const PHOTO_PRUNE_EVERY_MS = 24 * 60 * 60 * 1000;
+const MEALS_OUTBOX_KEY = 'family-hub-meals-outbox';   // { family, ops: { [recipeId]: { op, at } } }
+const MEALS_CURSOR_KEY = 'family-hub-meals-cursor';   // { family, since }: server time of the last check
+const MEALS_SEEDED_KEY = 'family-hub-meals-seeded';   // { family, at }: this device's recipes are in that family's table
+const MEALS_CHECK_EVERY_MS = 30000;     // at most one change check per 30 s; edits are sent straight away
+
+/** Turns a data: URL into a File, without fetch() (the page's CSP doesn't allow fetching data: URLs). */
+function dataUrlToFile(dataUrl){
+  const comma = dataUrl.indexOf(',');
+  const type = dataUrl.slice(5, dataUrl.indexOf(';'));
+  const bin = atob(dataUrl.slice(comma + 1));
+  const bytes = new Uint8Array(bin.length);
+  for(let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new File([bytes], 'photo', { type });
+}
+
+/** The fields the recipes table keeps. Anything else on the recipe stays on this device. */
+function tableRecipe(r){
+  return { id: r.id, name: r.name, ingredients: r.ingredients || [], instructions: r.instructions || '',
+           memory: r.memory || '', source: r.source || '', photoId: r.photoId || '' };
+}
+
+const recipePhotos = {
+  _db: null,           // Promise<IDBDatabase|null>; null means this browser can't keep photos
+  _mem: new Map(),     // id -> data URL, least recently used first
+  _queue: new Set(),   // ids waiting for the next batched load
+  _queueTimer: null,
+  _gone: new Set(),    // ids the server answered without, this session: redraws don't ask again
+  _observer: null,
+
+  /** A random UUID, the photo id format the server accepts. */
+  newId(){
+    if(crypto.randomUUID) return crypto.randomUUID();
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    const h = Array.from(b, x=>x.toString(16).padStart(2, '0')).join('');
+    return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+  },
+
+  /* Opens the photo cache once. Each record is { id, data, state } and state is
+     'local' (not on the server yet) or 'synced'. One field with two named
+     values, so a photo can't be both or neither. The 'state' index finds the
+     photos still to upload without loading every photo into memory. */
+  _open(){
+    if(!this._db){
+      this._db = new Promise(resolve=>{
+        try{
+          const req = indexedDB.open(PHOTO_DB_NAME, 1);
+          req.onupgradeneeded = ()=>{
+            const store = req.result.createObjectStore(PHOTO_STORE, { keyPath: 'id' });
+            store.createIndex('state', 'state');
+          };
+          req.onsuccess = ()=>resolve(req.result);
+          req.onerror = ()=>{ console.warn('[recipe photos] WARN photo cache unavailable', req.error); resolve(null); };
+          req.onblocked = ()=>{ console.warn('[recipe photos] WARN photo cache blocked by another tab'); resolve(null); };
+        }catch(err){ console.warn('[recipe photos] WARN photo cache unavailable', err); resolve(null); }
+      });
+    }
+    return this._db;
+  },
+
+  /* One request against the photo cache, as a promise. Resolves undefined when
+     there is no cache; rejects when the request fails (for example, the
+     device's storage is full). */
+  async _req(mode, make){
+    const db = await this._open();
+    if(!db) return undefined;
+    return new Promise((resolve, reject)=>{
+      const tx = db.transaction(PHOTO_STORE, mode);
+      const req = make(tx.objectStore(PHOTO_STORE));
+      tx.oncomplete = ()=>resolve(req.result);
+      tx.onerror = ()=>reject(tx.error || new Error('photo cache error'));
+      tx.onabort = ()=>reject(tx.error || new Error('photo cache full'));
+    });
+  },
+
+  _remember(id, data){
+    this._mem.delete(id);
+    this._mem.set(id, data);
+    while(this._mem.size > PHOTO_MEM_MAX) this._mem.delete(this._mem.keys().next().value);
+  },
+
+  /* Stores a new photo and returns its id. Order: this device first (works
+     offline and costs nothing), then the server when Family sync is on. If
+     the upload fails, the photo waits here and mealsSync sends it before the
+     recipe that uses it. Throws an Error fit to show the family only when the
+     photo could be kept nowhere. */
+  async add(data){
+    if(typeof data !== 'string' || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(data)){
+      throw new Error('That photo couldn\'t be used.');
+    }
+    // The server keeps JPEG only, under its size limit. Older recipes may hold a PNG or WebP.
+    if(!data.startsWith('data:image/jpeg;') || data.length > PHOTO_MAX_CHARS){
+      data = await downscaleToDataUrl(dataUrlToFile(data), RECIPE_PHOTO_DIM, RECIPE_PHOTO_QUALITY);
+      if(data.length > PHOTO_MAX_CHARS) throw new Error('That photo is too large. Try a smaller one.');
+    }
+    const id = this.newId();
+    let kept = false;
+    try{ kept = (await this._req('readwrite', st=>st.put({ id, data, state: 'local' }))) !== undefined; }
+    catch(err){ console.warn('[recipe photos] WARN could not keep photo on this device', err); }
+    if(mealsSync.family()){
+      try{ await this._upload({ id, data }); kept = true; }
+      catch(err){
+        if(!kept) throw new Error('The photo couldn\'t be saved: this device can\'t store it and the cloud can\'t be reached. Try again when you\'re online.');
+        console.info('[recipe photos] INFO photo kept on this device; it uploads with the recipe', err && err.message);
+      }
+    }
+    if(!kept) throw new Error('This browser can\'t store photos (private browsing?). Save the recipe without one.');
+    this._remember(id, data);
+    return id;
+  },
+
+  /* Sends one photo to the server, then marks it uploaded here. Sending the
+     same photo twice is harmless: the server answers 'already-there'. */
+  async _upload(rec){
+    await mealsSync.call('photo_put', { id: rec.id, data: rec.data });
+    try{ await this._req('readwrite', st=>st.put({ id: rec.id, data: rec.data, state: 'synced' })); }
+    catch(err){ console.warn('[recipe photos] WARN uploaded, but could not mark it here; it will be re-sent once', err); }
+  },
+
+  /** Before a recipe goes up: makes sure its photo is on the server. A photo not on this device came from the server already. */
+  async ensureUploaded(id){
+    let rec;
+    try{ rec = await this._req('readonly', st=>st.get(id)); }
+    catch(err){ console.warn('[recipe photos] WARN photo cache read failed', err); return; }
+    if(rec && rec.state === 'local') await this._upload(rec);
+  },
+
+  /** One photo's data URL, or null when it can't be found. Used by "Read the text" on a saved photo. */
+  async get(id){
+    const found = await this._load([id]);
+    return found.get(id) || null;
+  },
+
+  /* Loads photos by id, cheapest place first: memory, then this device, then
+     the server in batches of 12. Returns Map(id -> data URL). Throws only when
+     the server can't be reached; ids the server doesn't have are left out. */
+  async _load(ids){
+    const out = new Map(), need = [];
+    for(const id of ids){
+      if(this._mem.has(id)){ const d = this._mem.get(id); this._remember(id, d); out.set(id, d); }
+      else need.push(id);
+    }
+    // This device: the reads run in parallel on one connection.
+    const local = await Promise.all(need.map(id=>this._req('readonly', st=>st.get(id)).catch(()=>undefined)));
+    const fromServer = [];
+    need.forEach((id, i)=>{
+      const rec = local[i];
+      if(rec && rec.data){ out.set(id, rec.data); this._remember(id, rec.data); }
+      else if(!this._gone.has(id)) fromServer.push(id);
+    });
+    if(!fromServer.length || !mealsSync.family()) return out;
+    for(let i = 0; i < fromServer.length; i += PHOTO_BATCH){
+      const batch = fromServer.slice(i, i + PHOTO_BATCH);
+      // External call: Supabase, through fh_meals / family_hub_meals. Offline -> throws; the caller retries later.
+      const res = await mealsSync.call('photos_get', { ids: batch });
+      const got = new Set();
+      for(const p of (res && Array.isArray(res.photos) ? res.photos : [])){
+        if(!p || !batch.includes(p.id) || typeof p.data !== 'string' || !p.data.startsWith('data:image/jpeg;base64,')) continue;
+        got.add(p.id);
+        out.set(p.id, p.data);
+        this._remember(p.id, p.data);
+        this._req('readwrite', st=>st.put({ id: p.id, data: p.data, state: 'synced' }))
+          .catch(err=>console.warn('[recipe photos] WARN could not cache a downloaded photo', err));
+      }
+      batch.forEach(id=>{ if(!got.has(id)) this._gone.add(id); });
+    }
+    return out;
+  },
+
+  /* Fills every <img data-photoid> under `root` that has no picture yet.
+     Pictures already in memory appear at once. The rest load as they scroll
+     into view (or, inside a closed recipe card, when it opens), a batch at a
+     time, so a long list never downloads photos nobody looks at. `now`
+     skips the waiting: the recipe form's single preview. */
+  hydrate(root, now){
+    const imgs = Array.from((root || document).querySelectorAll('img[data-photoid]:not([src])'));
+    const rest = [];
+    for(const img of imgs){
+      const d = this._mem.get(img.dataset.photoid);
+      if(d) img.src = d; else rest.push(img);
+    }
+    if(!rest.length) return;
+    if(now || typeof IntersectionObserver === 'undefined'){ rest.forEach(img=>this._want(img.dataset.photoid)); return; }
+    // A fresh observer per list render: the last render's images are gone from the page, and keeping them observed would hold them in memory.
+    if(this._observer) this._observer.disconnect();
+    this._observer = new IntersectionObserver(entries=>{
+      for(const e of entries){
+        if(!e.isIntersecting) continue;
+        this._observer.unobserve(e.target);
+        this._want(e.target.dataset.photoid);
+      }
+    }, { rootMargin: '200px' });
+    rest.forEach(img=>this._observer.observe(img));
+  },
+
+  _want(id){
+    if(!isPhotoId(id)) return;
+    this._queue.add(id);
+    clearTimeout(this._queueTimer);
+    this._queueTimer = setTimeout(()=>this._drain(), 40);   // gathers the images that appear together into one call
+  },
+
+  async _drain(){
+    const ids = Array.from(this._queue);
+    this._queue.clear();
+    if(!ids.length) return;
+    let got;
+    try{ got = await this._load(ids); }
+    catch(err){
+      // Usually offline. The images stay empty and load on the next redraw.
+      if(!err || !err.offline) console.warn('[recipe photos] WARN loading photos failed', err);
+      return;
+    }
+    for(const id of ids){
+      document.querySelectorAll(`img[data-photoid="${CSS.escape(id)}"]`).forEach(img=>{
+        if(got.has(id)) img.src = got.get(id);
+        else if(this._gone.has(id) || !mealsSync.family()){ img.classList.add('photo-missing'); img.alt = 'Photo not available'; }
+      });
+    }
+  },
+
+  /* Recipes saved by the older version hold their photo inside them. Moves
+     each into the photo store and points the recipe at it. One recipe per
+     step, so a failure stops after one recipe instead of after all of them;
+     the rest wait for the next run. Returns how many moved. */
+  async migrateInline(){
+    const todo = state.meals.recipes.filter(r=>r.photo && !r.photoId).map(r=>({ id: r.id, data: r.photo }));
+    let moved = 0;
+    for(const t of todo){
+      const photoId = await this.add(t.data);    // throws when it can be kept nowhere: stop, retry next run
+      // Re-find it: the recipe may have been edited, removed, or replaced by a sync while that ran.
+      const r = state.meals.recipes.find(x=>x.id === t.id && x.photo === t.data);
+      if(!r) continue;   // the stored copy goes unused; the server cleanup removes it after 30 days
+      r.photoId = photoId;
+      delete r.photo;
+      mealsSync.markSave(r.id);
+      saveState();
+      moved++;
+    }
+    if(moved) console.info(`[recipe photos] INFO moved ${moved} photo(s) out of recipes`);
+    return moved;
+  },
+
+  /* Once a day: asks the server to drop photos no recipe has used for 30 days
+     and long-deleted recipes, then drops this device's cached copies of
+     photos that are on the server and no recipe here uses. Never touches a
+     photo that hasn't been uploaded yet. */
+  async pruneDaily(){
+    if(!mealsSync.family()) return;
+    let last = 0;
+    try{ last = Number(localStorage.getItem(PHOTO_PRUNE_KEY)) || 0; }catch(_){ /* treated as never */ }
+    if(Date.now() - last < PHOTO_PRUNE_EVERY_MS) return;
+    const res = await mealsSync.call('prune', {});
+    try{ localStorage.setItem(PHOTO_PRUNE_KEY, String(Date.now())); }catch(_){ /* runs again next time */ }
+    console.info('[recipe photos] INFO server cleanup', res);
+    const synced = await this._req('readonly', st=>st.index('state').getAllKeys(IDBKeyRange.only('synced')));
+    const used = new Set(state.meals.recipes.map(r=>r.photoId).filter(Boolean));
+    const drop = (synced || []).filter(id=>!used.has(id));
+    for(const id of drop) await this._req('readwrite', st=>st.delete(id));
+    if(drop.length) console.info(`[recipe photos] INFO dropped ${drop.length} unused cached photo(s)`);
+  }
+};
+
+const mealsSync = {
+  _running: null,      // the run in progress; overlapping triggers wait for it, then run once more
+  _again: false,
+  _kickTimer: null,
+  _kickDue: 0,         // when the scheduled run will start (ms since 1970)
+  _lastCheckAt: 0,
+  _seq: 0,
+  _reported: '',       // last error logged, so a repeating failure is logged once
+
+  /** The family whose recipes table this device uses, or null when Family sync is off. */
+  family(){
+    const mode = cloudSync.mode();
+    if(mode === 'member') return cloudSync.account.familyId || null;
+    if(mode === 'code'){ const cfg = cloudConfig(); return cfg ? cfg.familyId : null; }
+    return null;
+  },
+
+  /* One call to the recipes table. Signed-in members go through fh_meals (the
+     family comes from their sign-in); family-code devices through
+     family_hub_meals with the code. Both run the same server code. */
+  async call(op, args){
+    const mode = cloudSync.mode();
+    if(mode === 'member') return cloudSync._rpc('fh_meals', { op, args: args || {}, device: deviceId() });
+    const cfg = cloudConfig();
+    if(mode !== 'code' || !cfg) throw new Error('Family sync is off on this device.');
+    return cloudSync._rpc('family_hub_meals', { fid: cfg.familyId, op, args: args || {}, device: deviceId() });
+  },
+
+  _read(key){
+    try{ const v = JSON.parse(localStorage.getItem(key) || 'null'); return (v && typeof v === 'object') ? v : null; }
+    catch(_){ return null; }
+  },
+  _write(key, value){
+    try{ localStorage.setItem(key, JSON.stringify(value)); }
+    catch(err){ console.warn('[recipes] WARN could not save', key, err); }
+  },
+
+  /** What is waiting to be sent, for the current family: { [recipeId]: { op, at } }. */
+  outbox(){
+    const fam = this.family();
+    const box = this._read(MEALS_OUTBOX_KEY);
+    if(!fam || !box || box.family !== fam || !box.ops || typeof box.ops !== 'object') return {};
+    const ops = {};
+    for(const [id, e] of Object.entries(box.ops)){
+      if(e && (e.op === 'save' || e.op === 'delete') && Number.isFinite(e.at)) ops[id] = e;
+    }
+    return ops;
+  },
+  /* `at` tells one edit from the next, so finishing a send never clears a
+     newer edit to the same recipe made while it was on its way. */
+  _stamp(){ this._seq = (this._seq + 1) % 1000; return Date.now() * 1000 + this._seq; },
+  _mark(id, op){
+    const fam = this.family();
+    if(!fam) return;   // Family sync off: the recipe stays on this device
+    const ops = this.outbox();
+    ops[id] = { op, at: this._stamp() };
+    this._write(MEALS_OUTBOX_KEY, { family: fam, ops });
+    this.kick(true);
+  },
+  markSave(id){ this._mark(id, 'save'); },
+  markDelete(id){ this._mark(id, 'delete'); },
+  _done(id, entry){
+    const ops = this.outbox();
+    if(!ops[id] || ops[id].at !== entry.at) return;   // edited again while sending: that edit still goes
+    delete ops[id];
+    this._write(MEALS_OUTBOX_KEY, { family: this.family(), ops });
+  },
+
+  /* Schedules a run. `soon` for an edit just made; otherwise a short wait
+     gathers triggers that arrive together. A run already due sooner is never
+     pushed back: the board check calls this every few seconds, and without
+     that rule it kept delaying the send of an edit just made. */
+  kick(soon){
+    const due = Date.now() + (soon ? 300 : 1500);
+    if(this._kickTimer && this._kickDue <= due) return;
+    clearTimeout(this._kickTimer);
+    this._kickDue = due;
+    this._kickTimer = setTimeout(()=>{ this._kickTimer = null; this.run(); }, due - Date.now());
+  },
+
+  /** Wires the triggers: coming back online, and coming back to the app. Called once from init(). */
+  start(){
+    window.addEventListener('online', ()=>this.kick(true));
+    document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState === 'visible') this.kick(); });
+    this.kick();
+  },
+
+  /* One pass of the four steps (see the top of this section). Never throws:
+     failures are logged and the next trigger tries again. */
+  run(){
+    if(this._running){ this._again = true; return this._running; }
+    this._running = (async ()=>{
+      const started = Date.now();
+      try{
+        await this._runOnce();
+        this._reported = '';
+      }catch(err){
+        this._report(err, Date.now() - started);
+      }finally{
+        this._running = null;
+        if(this._again){ this._again = false; this.kick(true); }
+      }
+    })();
+    return this._running;
+  },
+
+  async _runOnce(){
+    if(!state || !state.meals) return;
+    const fam = this.family();
+    if(!fam){ await recipePhotos.migrateInline(); return; }   // no cloud: photos still move out of the recipes saved here
+    if(navigator.onLine === false) return;
+    await this._flush();                                       // 1
+    if(Date.now() - this._lastCheckAt >= MEALS_CHECK_EVERY_MS || !this._isSeeded(fam)){
+      await this._check(fam);                                  // 2 and 3
+      this._lastCheckAt = Date.now();
+    }
+    if(await recipePhotos.migrateInline()) await this._flush();   // 4
+    if(Object.keys(this.outbox()).length) await this._flush();    // the first upload, from step 3
+    await recipePhotos.pruneDaily();
+  },
+
+  _isSeeded(fam){ const s = this._read(MEALS_SEEDED_KEY); return !!(s && s.family === fam); },
+
+  /* True once this device has done its first full check against the recipes
+     table for its family: the table exists and works. boardOf() and
+     cloudSync.applyRemote() keep recipes on the board until then. */
+  tableReady(){ const fam = this.family(); return !!fam && this._isSeeded(fam); },
+
+  /* Sends the outbox one recipe at a time. A connection failure stops the
+     run, and everything left waits for the next one. A recipe the server
+     refuses for good (bad id, no name, over the family's limit) is logged
+     and dropped, so one bad recipe can't hold up all the others. */
+  async _flush(){
+    const ops = this.outbox();
+    for(const id of Object.keys(ops)){
+      const entry = ops[id];
+      try{
+        if(entry.op === 'delete'){
+          await this.call('delete', { id });
+        }else{
+          const r = state.meals.recipes.find(x=>x.id === id);
+          if(!r){ this._done(id, entry); continue; }   // gone from this device without a delete: nothing to send
+          if(r.photo && !r.photoId) continue;           // photo still inside the recipe: sent after migrateInline moves it
+          if(r.photoId) await recipePhotos.ensureUploaded(r.photoId);
+          try{
+            await this.call('save', { recipe: tableRecipe(r) });
+          }catch(err){
+            // The photo is on neither this device nor the server (cache cleared before it uploaded). Keep the recipe, lose the link.
+            if(!/not been uploaded/i.test(String(err && err.message))) throw err;
+            console.warn(`[recipes] WARN photo for "${r.name}" was lost before it uploaded; saving the recipe without it`);
+            delete r.photoId;
+            saveState();
+            await this.call('save', { recipe: tableRecipe(r) });
+          }
+        }
+        this._done(id, entry);
+      }catch(err){
+        if(err && !err.offline && /not valid|give the recipe a name|the most it can keep/i.test(String(err.message))){
+          this._done(id, entry);
+          this._report(err, 0, { recipe: id, op: entry.op });
+          if(/the most it can keep/i.test(err.message)) toast(err.message, 'error');
+          continue;
+        }
+        throw err;
+      }
+    }
+  },
+
+  /* Step 2: what changed since the last check, applied to this device's copy.
+     The server repeats the last five minutes on purpose, so applying is
+     written to be safe to repeat. Step 3 runs here too, because it needs a
+     full list of what the table holds. */
+  async _check(fam){
+    const seeded = this._isSeeded(fam);
+    const cur = this._read(MEALS_CURSOR_KEY);
+    const since = (seeded && cur && cur.family === fam && typeof cur.since === 'string') ? cur.since : '';
+    // External call: Supabase recipes table. Offline or refused -> throws; the next trigger retries.
+    const res = await this.call('since', { since });
+    if(!res || !Array.isArray(res.rows) || typeof res.now !== 'string') throw new Error('The recipes table sent an answer this version doesn\'t understand.');
+    if(this.family() !== fam) return;   // the family changed while the call was out
+
+    const waiting = this.outbox();
+    const list = state.meals.recipes;
+    const at = new Map(list.map((r, i)=>[r.id, i]));
+    const removed = new Set();
+    let changed = 0;
+    for(const row of res.rows){
+      if(!row || typeof row.id !== 'string') continue;
+      if(waiting[row.id]) continue;   // this device's newer edit is on its way up
+      if(row.deleted){ if(at.has(row.id)){ removed.add(row.id); changed++; } continue; }
+      const next = normalizeRecipe(row);
+      if(!next.name) continue;
+      if(at.has(row.id)){
+        const i = at.get(row.id);
+        if(synPrint(list[i]) !== synPrint(next)){ list[i] = next; changed++; }
+      }else{
+        list.push(next);
+        at.set(next.id, list.length - 1);
+        changed++;
+      }
+    }
+    if(removed.size) state.meals.recipes = list.filter(r=>!removed.has(r.id));
+
+    // Step 3: the first full check for this family. Everything the table has
+    // ever held, deleted ones included, is in res.rows, so "never seen" is exact.
+    if(!since && !seeded){
+      const known = new Set(res.rows.map(x=>x && x.id));
+      const ops = this.outbox();
+      let queued = 0;
+      for(const r of state.meals.recipes){
+        if(!known.has(r.id) && !ops[r.id]){ ops[r.id] = { op: 'save', at: this._stamp() }; queued++; }
+      }
+      this._write(MEALS_OUTBOX_KEY, { family: fam, ops });
+      this._write(MEALS_SEEDED_KEY, { family: fam, at: Date.now() });
+      // From here boardOf() leaves recipes out. Send the board once now, so the
+      // copy on the server sheds its recipes (and any photos inside them).
+      cloudSync.queuePush();
+      console.info(`[recipes] INFO first check for this family: ${res.rows.length} in the table, ${queued} from this device queued to upload`);
+    }
+
+    this._write(MEALS_CURSOR_KEY, { family: fam, since: res.now });
+    if(changed){
+      console.info(`[recipes] INFO ${changed} recipe change(s) from other devices`);
+      await saveLocalOnly();
+      render();
+    }
+  },
+
+  /* Logs a failure once per distinct message. Offline is normal, not an error. */
+  _report(err, ms, extra){
+    if(err && err.offline) return;
+    const msg = (err && err.message) || String(err);
+    console.warn('[recipes] ERROR', msg, extra || '');
+    if(msg === this._reported) return;
+    this._reported = msg;
+    try{ dailyLog.event('error', msg, Object.assign({ kind: 'recipes-sync', ms }, extra || {})); }
+    catch(_){ /* logging must never be the thing that breaks the page */ }
+  }
+};
+
 /* The one recipe form. It types a new recipe, adds one from a photo, checks
-   an imported one, and edits a saved one. Nothing touches the board until Save.
-     recipeModal()                         type a new recipe
-     recipeModal({ photoFirst: true })     add a recipe from a photo
-     recipeModal({ prefill, hint })        check an imported recipe
-     recipeModal({ recipe })               edit a saved recipe */
+   an imported or pasted one, and edits a saved one. Nothing is stored until Save.
+     recipeModal()                          type a new recipe
+     recipeModal({ photoFirst: true })      add a recipe from a photo
+     recipeModal({ prefill, hint })         check an imported or pasted recipe
+     recipeModal({ prefill, hint, inboxId}) ...one shared from the Share sheet;
+                                            saving clears it from the inbox
+     recipeModal({ recipe })                edit a saved recipe */
 function recipeModal(opts){
   const o = opts || {};
   const editing = o.recipe || null;
   const base = editing || o.prefill || {};
   const src = safeHttpUrl(base.source);
-  let rows = (base.ingredients || []).map(x=>({ amount: x.amount || '', item: x.item || '' }));
-  if(!rows.length) rows = [{ amount: '', item: '' }];
-  let photo = typeof base.photo === 'string' ? base.photo : '';
-  let lastFile = null;                // the full-size photo just picked; OCR reads it at higher resolution
+  // Ingredient rows: { amount (numbers only), unit (a Measurement code), item, note }.
+  const emptyRow = ()=>({ amount: '', unit: '', item: '', note: '' });
+  let rows = (base.ingredients || []).map(normalizeIngredientRow);
+  if(!rows.length) rows = [emptyRow()];
+  /* The photo, as exactly one of:
+       { kind:'none' }
+       { kind:'saved', id }          in the photo store already (a saved recipe's photo)
+       { kind:'new', data, file }    picked in this form; `file` is the full-size
+                                     original, which "Read the text" reads at a
+                                     higher resolution. Also an older recipe whose
+                                     photo is still inside it (file null): Save
+                                     moves it to the photo store.
+     It is stored only on Save. */
+  let pic = isPhotoId(base.photoId) ? { kind: 'saved', id: base.photoId }
+          : (typeof base.photo === 'string' && base.photo) ? { kind: 'new', data: base.photo, file: null }
+          : { kind: 'none' };
   const title = editing ? 'Edit recipe' : o.prefill ? 'Check this recipe' : o.photoFirst ? 'Add a recipe from a photo' : 'Add a recipe';
-  const hint = o.hint || (o.photoFirst ? 'Take a photo of the recipe or choose one from your library. Tap "Read the text" to fill in the recipe from the photo, then check it before saving. Or just name it and type the rest.' : '');
+  const hint = o.hint || (o.photoFirst ? 'Take a photo of the recipe or choose one from your library, including screenshots. Tap "Read the text" to fill in the recipe from the photo, then check it before saving. Or just name it and type the rest.' : '');
   openModal(`
     <h3>${title}</h3>
     ${hint ? `<p class="ai-note">${escapeHtml(hint)}</p>` : ''}
@@ -7009,6 +7959,7 @@ function recipeModal(opts){
     </div>
     <div class="field"><label for="rcName">Recipe name</label><input id="rcName" maxlength="120" value="${escapeHtml(base.name || '')}" placeholder="Grandma's chili"></div>
     <div class="field"><label>Ingredients</label>
+      <div class="rc-row rc-head" aria-hidden="true"><span class="rc-amt-in">Amount</span><span class="rc-unit-in">Measurement</span><span class="rc-item-in">Ingredient</span><span class="rc-head-x"></span></div>
       <div id="rcRows"></div>
       <button class="btn btn-ghost" type="button" id="rcAddRow">+ Add ingredient</button>
     </div>
@@ -7020,34 +7971,39 @@ function recipeModal(opts){
       <button class="btn btn-primary" id="rcSave">Save</button>
     </div>`);
 
-  // Photo: preview + remove. Data URLs only ever come from downscaleToDataUrl().
+  // Photo: preview, "Read the text", remove. A saved photo loads from the
+  // photo store; a new one is a data URL from downscaleToDataUrl().
   const drawPhoto = ()=>{
     const view = document.getElementById('rcPhotoView');
     if(!view) return;
-    view.innerHTML = photo
-      ? `<img class="rc-photo-preview" src="${escapeHtml(photo)}" alt="Recipe photo">
+    const img = pic.kind === 'saved' ? `<img class="rc-photo-preview" data-photoid="${escapeHtml(pic.id)}" alt="Recipe photo">`
+              : pic.kind === 'new'   ? `<img class="rc-photo-preview" src="${escapeHtml(pic.data)}" alt="Recipe photo">`
+              : '';
+    view.innerHTML = img
+      ? `${img}
          <div class="meal-tools" style="margin-top:0;">
            <button class="btn btn-primary" type="button" id="rcOcrBtn">🔤 Read the text</button>
            <button class="btn btn-ghost" type="button" id="rcPhotoDel">Remove photo</button>
          </div>
          <p class="ai-note" id="rcOcrStatus" aria-live="polite"></p>`
       : '';
+    if(pic.kind === 'saved') recipePhotos.hydrate(view, true);
     const del = document.getElementById('rcPhotoDel');
-    if(del) del.onclick = ()=>{ photo = ''; lastFile = null; drawPhoto(); };
+    if(del) del.onclick = ()=>{ pic = { kind: 'none' }; drawPhoto(); };
     const read = document.getElementById('rcOcrBtn');
     if(read) read.onclick = readText;
   };
   /* "Take a photo" asks the phone for its camera (capture); "Choose from
-     library" opens the photo picker. Desktop browsers ignore capture and show
-     a file picker for both. The photo is shrunk on the device and re-saved as
-     JPEG, which also drops camera data such as GPS location. */
+     library" opens the photo picker, screenshots included. Desktop browsers
+     ignore capture and show a file picker for both. The photo is shrunk on
+     the device and re-saved as JPEG, which also drops camera data such as GPS
+     location. */
   const pick = async input=>{
     const file = input.files && input.files[0];
     input.value = '';               // so picking the same photo again still fires
     if(!file) return;
     try{
-      photo = await downscaleToDataUrl(file, RECIPE_PHOTO_DIM, RECIPE_PHOTO_QUALITY);
-      lastFile = file;
+      pic = { kind: 'new', data: await downscaleToDataUrl(file, RECIPE_PHOTO_DIM, RECIPE_PHOTO_QUALITY), file };
       drawPhoto();
     }catch(err){ toast((err && err.message) || 'That photo couldn\'t be used.', 'error'); }
   };
@@ -7063,29 +8019,58 @@ function recipeModal(opts){
   const drawRows = focusLast=>{
     rowsBox.innerHTML = rows.map((x,i)=>`
       <div class="rc-row">
-        <input class="rc-amt-in" data-rowamt="${i}" maxlength="60" value="${escapeHtml(x.amount)}" placeholder="Amount" aria-label="Amount for ingredient ${i+1}">
-        <input class="rc-item-in" data-rowitem="${i}" maxlength="200" value="${escapeHtml(x.item)}" placeholder="Ingredient" aria-label="Ingredient ${i+1}">
+        <input class="rc-amt-in" data-rowamt="${i}" maxlength="30" value="${escapeHtml(x.amount)}" placeholder="2" aria-label="Amount for ingredient ${i+1} (numbers only)">
+        <select class="rc-unit-in" data-rowunit="${i}" aria-label="Measurement for ingredient ${i+1}">${measurementOptions(x.unit)}</select>
+        <input class="rc-item-in" data-rowitem="${i}" maxlength="200" value="${escapeHtml(x.item)}" placeholder="flour" aria-label="Ingredient ${i+1}">
         <button class="row-x" type="button" data-rowdel="${i}" title="Remove this ingredient" aria-label="Remove ingredient ${i+1}">✕</button>
+        <input class="rc-note-in" data-rownote="${i}" maxlength="200" value="${escapeHtml(x.note)}" placeholder="Notes" aria-label="Notes for ingredient ${i+1}">
       </div>`).join('');
     rowsBox.querySelectorAll('[data-rowamt]').forEach(el=>{ el.oninput = ()=>{ rows[+el.dataset.rowamt].amount = el.value; }; });
+    /* Amount takes numbers only. Words typed into it ("2 cups", "a pinch")
+       become the Measurement (and anything that isn't a measurement goes to
+       Notes) once focus leaves the whole row, so
+       nothing shifts while someone is still typing in that row (tapping from
+       Amount to Measurement is staying in the row). normalizeRecipe() applies
+       the same rule on save, so a row can't be stored any other way. */
+    rowsBox.querySelectorAll('.rc-row').forEach((rowEl, i)=>{
+      rowEl.addEventListener('focusout', e=>{
+        if(e.relatedTarget && rowEl.contains(e.relatedTarget)) return;
+        const row = rows[i];
+        if(!row || isNumericAmount(row.amount)) return;
+        const fixed = normalizeIngredientRow(row);
+        Object.assign(row, fixed);
+        rowEl.querySelector('[data-rowamt]').value = row.amount;
+        rowEl.querySelector('[data-rowunit]').value = row.unit;
+        rowEl.querySelector('[data-rownote]').value = row.note;
+        toast('Amount takes numbers only, so the words moved to Measurement and Notes.', 'success');
+      });
+    });
+    rowsBox.querySelectorAll('[data-rowunit]').forEach(el=>{
+      // Full names while the list is open (focus on a phone, mousedown on a
+      // computer), codes again once a choice is made or the box is left.
+      el.onfocus = el.onmousedown = ()=>measurementLabels(el, true);
+      el.onblur = ()=>measurementLabels(el, false);
+      el.onchange = ()=>{ rows[+el.dataset.rowunit].unit = el.value; measurementLabels(el, false); };
+    });
+    rowsBox.querySelectorAll('[data-rownote]').forEach(el=>{ el.oninput = ()=>{ rows[+el.dataset.rownote].note = el.value; }; });
     rowsBox.querySelectorAll('[data-rowitem]').forEach(el=>{ el.oninput = ()=>{ rows[+el.dataset.rowitem].item = el.value; }; });
     rowsBox.querySelectorAll('[data-rowdel]').forEach(b=>{
       b.onclick = ()=>{
         rows.splice(+b.dataset.rowdel, 1);
-        if(!rows.length) rows.push({ amount: '', item: '' });
+        if(!rows.length) rows.push(emptyRow());
         drawRows();
       };
     });
     if(focusLast){ const last = rowsBox.querySelector(`[data-rowamt="${rows.length-1}"]`); if(last) last.focus(); }
   };
-  document.getElementById('rcAddRow').onclick = ()=>{ rows.push({ amount: '', item: '' }); drawRows(true); };
+  document.getElementById('rcAddRow').onclick = ()=>{ rows.push(emptyRow()); drawRows(true); };
 
   /* "Read the text": OCR the photo on this device and fill the form. Empty
      fields are filled; ingredients and steps already typed are kept, and what
      the photo adds goes after them. Defined before drawPhoto() first runs,
      because the button it draws calls this. */
   const readText = async ()=>{
-    if(!photo){ toast('Add a photo first.', 'error'); return; }
+    if(pic.kind === 'none'){ toast('Add a photo first.', 'error'); return; }
     if(ocrBusy) return;
     ocrBusy = true;
     const formName = document.getElementById('rcName');   // to tell if this form is still the one open
@@ -7095,17 +8080,22 @@ function recipeModal(opts){
     const started = Date.now();
     try{
       say('Getting the text reader ready… the first time downloads about 7 MB.');
-      const source = lastFile ? await downscaleToDataUrl(lastFile, OCR_MAX_DIM, 0.92) : photo;
+      let source;
+      if(pic.kind === 'new') source = pic.file ? await downscaleToDataUrl(pic.file, OCR_MAX_DIM, 0.92) : pic.data;
+      else{
+        source = await recipePhotos.get(pic.id);
+        if(!source) throw new Error('This photo isn\'t on this device yet. Try again when you\'re online.');
+      }
       const text = await ocrImage(source, (label, f)=>say(`${label}… ${Math.round(f * 100)}%`));
       if(document.getElementById('rcName') !== formName) return;   // closed or replaced while reading
       const found = parseRecipeText(text);
       if(!found.name && !found.ingredients.length && !found.instructions){
-        say('No text was found. Try a clearer, closer photo with good light.');
+        say('No text was found. Try a clearer, closer photo with good light, or use "Paste text" with iPhone Live Text.');
         return;
       }
       if(!formName.value.trim() && found.name) formName.value = found.name;
       if(found.ingredients.length){
-        rows = rows.filter(x=>x.item.trim() || x.amount.trim()).concat(found.ingredients);
+        rows = rows.filter(x=>x.item.trim() || x.amount.trim() || x.unit || x.note.trim()).concat(found.ingredients);
         drawRows();
       }
       if(found.instructions){
@@ -7130,47 +8120,92 @@ function recipeModal(opts){
   drawRows();
 
   document.getElementById('rcCancel').onclick = closeModal;
-  document.getElementById('rcSave').onclick = ()=>{
+  /* Save. Order: check the name (free) -> store a new photo (the slow part,
+     and the only part that can fail) -> write the recipe here -> queue it for
+     the recipes table. Nothing changes on the board or in the table until the
+     photo is safely kept somewhere. */
+  let saving = false;
+  document.getElementById('rcSave').onclick = async ()=>{
+    if(saving) return;
     const nameEl = document.getElementById('rcName');
     const name = nameEl.value.trim();
     if(!name){ toast('Give the recipe a name first.', 'error'); nameEl.focus(); return; }
-    const recipe = normalizeRecipe({
-      id: editing ? editing.id : uid(),
-      name,
-      ingredients: rows,
-      instructions: document.getElementById('rcInst').value,
-      memory: document.getElementById('rcMem').value,
-      photo,
-      source: src ? src.href : ''
-    });
-    // A new or changed photo has to fit on the board, which is one synced document.
-    if(recipe.photo && recipe.photo !== (editing && editing.photo)){
-      if(JSON.stringify(state).length + recipe.photo.length > RECIPE_BOARD_LIMIT){
-        toast('There\'s no room for another photo on the family board. Remove a photo from another recipe, or save this one without a photo.', 'error');
-        return;
-      }
+    const btn = document.getElementById('rcSave');
+    saving = true;
+    btn.disabled = true;
+    btn.textContent = pic.kind === 'new' ? 'Saving photo…' : 'Saving…';
+    try{
+      const photoId = pic.kind === 'saved' ? pic.id
+                    : pic.kind === 'new'   ? await recipePhotos.add(pic.data)
+                    : '';
+      const recipe = normalizeRecipe({
+        id: editing ? editing.id : uid(),
+        name,
+        ingredients: rows,
+        instructions: document.getElementById('rcInst').value,
+        memory: document.getElementById('rcMem').value,
+        photoId,
+        source: src ? src.href : ''
+      });
+      const at = editing ? state.meals.recipes.findIndex(x=>x.id === editing.id) : -1;
+      if(at >= 0) state.meals.recipes[at] = recipe; else state.meals.recipes.push(recipe);
+      if(o.inboxId) state.meals.inbox = (state.meals.inbox || []).filter(x=>x.id !== o.inboxId);
+      saveState();
+      mealsSync.markSave(recipe.id);
+      closeModal(); render();
+      toast(`Saved “${name}” to recipes 📖`, 'success');
+    }catch(err){
+      const msg = (err && err.message) || 'That recipe couldn\'t be saved.';
+      toast(msg, 'error');
+      try{ dailyLog.event('error', msg, { kind: 'recipe-save' }); }
+      catch(_){ /* logging must never be the thing that breaks the page */ }
+    }finally{
+      saving = false;
+      if(document.body.contains(btn)){ btn.disabled = false; btn.textContent = 'Save'; }
     }
-    const at = editing ? state.meals.recipes.findIndex(x=>x.id === editing.id) : -1;
-    if(at >= 0) state.meals.recipes[at] = recipe; else state.meals.recipes.push(recipe);
-    saveState(); closeModal(); render();
-    toast(`Saved “${name}” to recipes 📖`, 'success');
   };
 }
 
 /* "From a website": paste a recipe page's address, the recipe-import function
-   copies the page's own recipe data, and the recipe form opens filled in. */
-function recipeWebModal(){
+   copies the page's own recipe data, and the recipe form opens filled in.
+     recipeWebModal()                 empty box
+     recipeWebModal({ url, inboxId }) a link shared from the Share sheet:
+                                      filled in and started straight away
+   Also shows how to set up the Share sheet Shortcut, with this family's values. */
+function recipeWebModal(opts){
+  const o = opts || {};
+  const fam = mealsSync.family();
+  const proj = fam ? cloudProject() : null;
+  const shortcut = fam && proj ? `
+    <details class="rc-shortcut">
+      <summary>📲 Add “Save to Family Hub” to the iPhone Share sheet</summary>
+      <ol>
+        <li>Open the <strong>Shortcuts</strong> app, tap <strong>+</strong>, and name it <strong>Save to Family Hub</strong>.</li>
+        <li>Tap <strong>ⓘ</strong> (details), turn on <strong>Show in Share Sheet</strong>, and set it to receive <strong>URLs</strong> and <strong>Safari web pages</strong>.</li>
+        <li>Add the action <strong>Get URLs from Input</strong>.</li>
+        <li>Add <strong>Get Contents of URL</strong> with the address below. Tap <strong>Show More</strong>: Method <strong>POST</strong>; add a header named <strong>apikey</strong> with the key below; Request Body <strong>JSON</strong> with three text fields: <strong>fid</strong> = the family code below, <strong>kind</strong> = <code>recipe-link</code>, <strong>item_name</strong> = <em>URLs</em> (from step 3).</li>
+        <li>Add <strong>Show Notification</strong> and choose <em>Contents of URL</em> as its text. It says <code>"added"</code> when it worked.</li>
+      </ol>
+      <p class="ai-note">Then, on a recipe page in Safari: <strong>Share → Save to Family Hub</strong>. The link waits at the top of the Recipes tab under “Shared to Family Hub”, ready to import.</p>
+      <div class="field"><label>Address</label><input class="rc-copy" readonly value="${escapeHtml(proj.url)}/rest/v1/rpc/family_hub_add"></div>
+      <div class="field"><label>apikey</label><input class="rc-copy" readonly value="${escapeHtml(proj.key)}"></div>
+      <div class="field"><label>Family code (fid)</label><input class="rc-copy" readonly value="${escapeHtml(fam)}"></div>
+      <p class="ai-note">Keep the family code private: it is your family's key. The Shortcut can only add links, but until the lockdown SQL has been run, anyone holding the code can also open the family board.</p>
+    </details>` : `<p class="ai-note">To share recipes from Safari's Share sheet, turn on Family sync first (the ☁️ panel).</p>`;
   openModal(`
     <h3>Add a recipe from a website</h3>
     <p class="ai-note">Copy the address of a recipe page, paste it here, and check the recipe before saving.</p>
-    <div class="field"><label for="riUrl">Recipe page address</label><input id="riUrl" type="url" inputmode="url" autocomplete="off" placeholder="https://…"></div>
+    <div class="field"><label for="riUrl">Recipe page address</label><input id="riUrl" type="url" inputmode="url" autocomplete="off" placeholder="https://…" value="${escapeHtml(o.url || '')}"></div>
     <div class="modal-actions">
       <button class="btn btn-ghost" id="riCancel">Cancel</button>
       <button class="btn btn-primary" id="riGo">Import</button>
-    </div>`);
+    </div>
+    ${o.url ? '' : shortcut}`);
   const input = document.getElementById('riUrl');
   const go = document.getElementById('riGo');
   document.getElementById('riCancel').onclick = closeModal;
+  // Tapping a read-only value selects all of it, ready for Copy.
+  document.querySelectorAll('.rc-copy').forEach(el=>{ el.onfocus = ()=>el.select(); });
   const run = async ()=>{
     const link = safeHttpUrl(input.value.trim());
     if(!link){ toast('Paste the full address, starting with https://', 'error'); input.focus(); return; }
@@ -7187,11 +8222,12 @@ function recipeWebModal(){
           instructions: (out.recipe.instructions || []).join('\n'),
           source: out.source
         },
-        hint: 'Copied from the page\'s own recipe card. Check the amounts before saving.'
+        hint: 'Copied from the page\'s own recipe card. Check the amounts before saving.',
+        inboxId: o.inboxId
       });
     }catch(err){
       const msg = (err && err.message) || 'That recipe couldn\'t be imported.';
-      toast(msg, 'error');
+      toast(o.inboxId ? `${msg} You can open the page, screenshot it, and use “From a photo” or “Paste text”.` : msg, 'error');
       try{ dailyLog.event('error', msg, { kind: 'recipe-import', host: link.hostname, ms: Date.now() - started }); }
       catch(_){ /* logging must never be the thing that breaks the page */ }
       if(document.body.contains(go)){ go.disabled = false; go.textContent = 'Import'; }
@@ -7201,7 +8237,34 @@ function recipeWebModal(){
   };
   go.onclick = run;
   input.onkeydown = e=>{ if(e.key === 'Enter') run(); };
-  input.focus();
+  if(o.url) run(); else input.focus();
+}
+
+/* "Paste text": the free workaround for photos and screenshots. iPhone Live
+   Text reads the text in a photo on the device (often better than the in-app
+   reader, and with nothing to download); the family copies it and pastes it
+   here. parseRecipeText() sorts it into the recipe form to check. */
+function recipePasteModal(){
+  openModal(`
+    <h3>Paste a recipe's text</h3>
+    <p class="ai-note">On iPhone: open the photo or screenshot in Photos, press and hold on the recipe text (or tap the text-scan button), tap <strong>Select All</strong>, then <strong>Copy</strong>. Paste it below. Text copied from a web page, an email, or a note works too.</p>
+    <div class="field"><label for="rpText">Recipe text</label><textarea id="rpText" rows="10" maxlength="30000" placeholder="Paste the recipe here"></textarea></div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="rpCancel">Cancel</button>
+      <button class="btn btn-primary" id="rpGo">Fill in the recipe</button>
+    </div>`);
+  const box = document.getElementById('rpText');
+  document.getElementById('rpCancel').onclick = closeModal;
+  document.getElementById('rpGo').onclick = ()=>{
+    const text = box.value.trim();
+    if(!text){ toast('Paste the recipe text first.', 'error'); box.focus(); return; }
+    const found = parseRecipeText(text);
+    recipeModal({
+      prefill: found,
+      hint: 'Filled in from the text you pasted. Check that ingredients and steps landed in the right place before saving.'
+    });
+  };
+  box.focus();
 }
 function mealSlotModal(key){
   const [date, slot] = key.split('|');
@@ -8251,6 +9314,10 @@ grant execute on function family_hub_put(text, text, bigint, text) to anon, auth
 -- without being handed the whole board: this adds, and only adds. It cannot
 -- read anything back, cannot edit and cannot delete, and it quietly ignores
 -- anything already on the list, so a Shortcut is safe to run on a schedule.
+-- kind 'recipe-link' is the Share sheet Shortcut: it drops a recipe page's
+-- address into meals.inbox, where the Recipes tab offers to import it. The
+-- page itself is only ever downloaded later, by the recipe-import function,
+-- which has its own guard against private and internal addresses.
 drop function if exists family_hub_add(text, text, text, text, text, text);
 create or replace function family_hub_add(
   fid       text,
@@ -8277,12 +9344,19 @@ begin
   if fid is null or length(fid) < 12 then
     raise exception 'family id is too short to be safe';
   end if;
-  if kind is null or kind not in ('grocery','todo') then
-    raise exception 'kind must be grocery or todo';
+  if kind is null or kind not in ('grocery','todo','recipe-link') then
+    raise exception 'kind must be grocery, todo or recipe-link';
   end if;
 
-  clean := left(btrim(coalesce(item_name, '')), 200);
-  if clean = '' then return 'skipped'; end if;
+  -- A page address can run long; list items stay short.
+  if kind = 'recipe-link' then
+    clean := btrim(coalesce(item_name, ''));
+    if clean = '' then return 'skipped'; end if;
+    if length(clean) > 2000 or clean !~* '^https?://[^[:space:]]+$' then return 'not-a-link'; end if;
+  else
+    clean := left(btrim(coalesce(item_name, '')), 200);
+    if clean = '' then return 'skipped'; end if;
+  end if;
 
   select payload::jsonb into doc from family_hub_state where family_id = fid for update;
   if doc is null then return 'no-family'; end if;
@@ -8304,6 +9378,24 @@ begin
       'id', newid, 'name', clean, 'qty', '',
       'note', left(btrim(coalesce(note, '')), 300),
       'done', false, 'order', jsonb_array_length(arr)
+    ));
+
+  elsif kind = 'recipe-link' then
+    if doc->'meals' is null then doc := jsonb_set(doc, '{meals}', '{}'::jsonb); end if;
+    arr := coalesce(doc#>'{meals,inbox}', '[]'::jsonb);
+
+    -- Already waiting, or already a saved recipe: nothing to do.
+    if exists (select 1 from jsonb_array_elements(arr) i where i->>'url' = clean)
+       or exists (select 1 from family_hub_meals m
+                   where m.family_id = fid and m.source = clean and m.deleted_at is null)
+    then return 'already-there'; end if;
+    -- The inbox rides in the board, so it stays small.
+    if jsonb_array_length(arr) >= 50 then return 'inbox-full'; end if;
+
+    doc := jsonb_set(doc, '{meals,inbox}', arr || jsonb_build_object(
+      'id', newid, 'url', clean,
+      'title', left(btrim(coalesce(note, '')), 120),
+      'addedAt', to_char(now() at time zone 'utc', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
     ));
 
   else
@@ -8357,7 +9449,9 @@ begin
   end if;
 
   update family_hub_state
-     set payload = doc::text, rev = rev + 1, updated_by = 'reminders', updated_at = now()
+     set payload = doc::text, rev = rev + 1,
+         updated_by = case when kind = 'recipe-link' then 'share' else 'reminders' end,
+         updated_at = now()
    where family_id = fid;
   return 'added';
 end;
@@ -8922,19 +10016,406 @@ grant execute on function public.fh_members() to authenticated;
 grant execute on function public.fh_set_member(text, text) to authenticated;
 grant execute on function public.fh_remove_member(text) to authenticated;
 grant execute on function public.fh_get_settings() to authenticated;
-grant execute on function public.fh_put_settings(jsonb) to authenticated;`;
+grant execute on function public.fh_put_settings(jsonb) to authenticated;
+
+-- ===== Recipes (the Meals table) and recipe photos =====
+-- Recipes live in family_hub_meals, one row each, instead of inside the
+-- board. Each recipe's ingredients are rows of family_hub_meal_ingredients,
+-- one per ingredient, with amount, measurement, ingredient and notes as
+-- separate columns; measurement must be a code in family_hub_measurements
+-- (the recipe form's Measurement dropdown). The board is
+-- one document that every device downloads on every change; recipes with
+-- photos made it heavy and capped the family at a few dozen photos. The
+-- weekly plan, pantry and grocery list stay on the board.
+--
+-- Photos have their own table, so loading the recipe list never downloads a
+-- photo. A photo never changes once stored (a replaced photo gets a new id),
+-- which is what lets every device cache photos without them going stale.
+--
+-- Like the board, both tables are reachable only through the functions below:
+--   fh_meals(op, args, device)               signed-in (Google) members
+--   family_hub_meals(fid, op, args, device)  the older family code
+-- Both hand the actual work to fh_internal_meals, which nobody can call
+-- directly. One door per sign-in style, not one per action, so locking down
+-- the family code later is one line.
+
+create table if not exists public.family_hub_photos (
+  family_id  text not null references public.family_hub_state(family_id) on delete cascade,
+  id         text not null check (id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
+  data       text not null check (length(data) <= 700000 and data ~ '^data:image/jpeg;base64,[A-Za-z0-9+/=]+$'),
+  created_at timestamptz not null default now(),
+  primary key (family_id, id)
+);
+alter table public.family_hub_photos enable row level security;
+revoke all on table public.family_hub_photos from anon, authenticated;
+
+-- A deleted recipe keeps its row, emptied, with deleted_at set: that is how
+-- the other devices learn it is gone. Old ones are cleared out by 'prune'.
+-- A live recipe must have a name, and a photo_id must point at a stored
+-- photo of the same family; the table refuses anything else.
+create table if not exists public.family_hub_meals (
+  family_id    text not null references public.family_hub_state(family_id) on delete cascade,
+  id           text not null check (id ~ '^[A-Za-z0-9_-]{1,40}$'),
+  name         text not null default '' check (length(name) <= 120),
+  instructions text not null default '' check (length(instructions) <= 20000),
+  memory       text check (length(memory) <= 1000),
+  source       text check (length(source) <= 2000),
+  photo_id     text,
+  created_at   timestamptz not null default now(),
+  updated_at   timestamptz not null default now(),
+  updated_by   text not null default '',
+  deleted_at   timestamptz,
+  primary key (family_id, id),
+  foreign key (family_id, photo_id) references public.family_hub_photos (family_id, id) on delete set null (photo_id),
+  check (deleted_at is not null or length(btrim(name)) > 0)
+);
+alter table public.family_hub_meals enable row level security;
+revoke all on table public.family_hub_meals from anon, authenticated;
+create index if not exists family_hub_meals_updated_idx on public.family_hub_meals (family_id, updated_at);
+create index if not exists family_hub_meals_photo_idx on public.family_hub_meals (family_id, photo_id) where photo_id is not null;
+
+-- The Measurement dropdown: every code the recipe form offers, following the
+-- kitchen conversion charts Mark supplied (ts and Ts are teaspoon and
+-- tablespoon). The app has the same list (RECIPE_MEASUREMENTS in index.html);
+-- both are written from one list, so add a measurement in both places. Re-running this updates labels
+-- and order. In the Supabase table editor, the measurement column of
+-- family_hub_meal_ingredients offers these as its choices.
+create table if not exists public.family_hub_measurements (
+  code  text primary key check (length(code) between 1 and 20),
+  label text not null,
+  kind  text not null,
+  sort  integer not null
+);
+alter table public.family_hub_measurements enable row level security;
+revoke all on table public.family_hub_measurements from anon, authenticated;
+insert into public.family_hub_measurements (code, label, kind, sort) values
+  ('mL', 'mL (milliliter)', 'Metric', 1),
+  ('cL', 'cL (centiliter)', 'Metric', 2),
+  ('dL', 'dL (deciliter)', 'Metric', 3),
+  ('L', 'L (liter)', 'Metric', 4),
+  ('mg', 'mg (milligram)', 'Metric', 5),
+  ('g', 'g (gram)', 'Metric', 6),
+  ('kg', 'kg (kilogram)', 'Metric', 7),
+  ('ts', 'ts (teaspoon, tsp)', 'US / imperial', 8),
+  ('Ts', 'Ts (tablespoon, tbsp)', 'US / imperial', 9),
+  ('dsp', 'dsp (dessertspoon)', 'US / imperial', 10),
+  ('cup', 'cup (C)', 'US / imperial', 11),
+  ('fl oz', 'fl oz (fluid ounce)', 'US / imperial', 12),
+  ('oz', 'oz (ounce)', 'US / imperial', 13),
+  ('lb', 'lb (pound)', 'US / imperial', 14),
+  ('pt', 'pt (pint)', 'US / imperial', 15),
+  ('qt', 'qt (quart)', 'US / imperial', 16),
+  ('gal', 'gal (gallon)', 'US / imperial', 17),
+  ('pinch', 'pinch (1/16 ts)', 'Small amounts', 18),
+  ('dash', 'dash (1/8 ts)', 'Small amounts', 19),
+  ('drop', 'drop', 'Small amounts', 20),
+  ('shake', 'shake (salt or pepper shaker)', 'Small amounts', 21),
+  ('spin', 'spin (salt or pepper grinder)', 'Small amounts', 22),
+  ('to taste', 'to taste', 'Small amounts', 23),
+  ('clove', 'clove', 'Kitchen counts', 24),
+  ('slice', 'slice', 'Kitchen counts', 25),
+  ('piece', 'piece', 'Kitchen counts', 26),
+  ('stick', 'stick', 'Kitchen counts', 27),
+  ('knob', 'knob', 'Kitchen counts', 28),
+  ('rasher', 'rasher', 'Kitchen counts', 29),
+  ('fillet', 'fillet', 'Kitchen counts', 30),
+  ('handful', 'handful', 'Kitchen counts', 31),
+  ('bunch', 'bunch', 'Kitchen counts', 32),
+  ('head', 'head', 'Kitchen counts', 33),
+  ('sprig', 'sprig', 'Kitchen counts', 34),
+  ('stalk', 'stalk', 'Kitchen counts', 35),
+  ('ear', 'ear', 'Kitchen counts', 36),
+  ('mug', 'mug', 'Kitchen counts', 37),
+  ('glass', 'glass', 'Kitchen counts', 38),
+  ('can', 'can', 'Packages', 39),
+  ('tin', 'tin', 'Packages', 40),
+  ('jar', 'jar', 'Packages', 41),
+  ('bottle', 'bottle', 'Packages', 42),
+  ('carton', 'carton', 'Packages', 43),
+  ('package', 'package', 'Packages', 44),
+  ('packet', 'packet', 'Packages', 45),
+  ('sachet', 'sachet', 'Packages', 46),
+  ('bag', 'bag', 'Packages', 47),
+  ('box', 'box', 'Packages', 48),
+  ('container', 'container', 'Packages', 49),
+  ('envelope', 'envelope', 'Packages', 50),
+  ('punnet', 'punnet', 'Packages', 51),
+  ('cm', 'cm (centimeter)', 'Length', 52),
+  ('mm', 'mm (millimeter)', 'Length', 53),
+  ('inch', 'inch', 'Length', 54)
+on conflict (code) do update set label = excluded.label, kind = excluded.kind, sort = excluded.sort;
+
+-- What the Amount column may hold: nothing, or numbers only -- 2, 1.5, 1,5,
+-- 1/2, 1 1/2, a fraction sign (½), 1½, and ranges of those (2-3). The app
+-- writes amounts in exactly this form (cleanAmount in index.html).
+create or replace function public.fh_amount_ok(v text)
+returns boolean
+language sql immutable set search_path = '' as $$
+  select v = '' or v ~ '^([0-9]+ [0-9]+/[0-9]+|[0-9]+/[0-9]+|[0-9]+([.,][0-9]+)?|[½⅓⅔¼¾⅕⅛⅜⅝⅞])( ?[½⅓⅔¼¾⅕⅛⅜⅝⅞])?(-([0-9]+ [0-9]+/[0-9]+|[0-9]+/[0-9]+|[0-9]+([.,][0-9]+)?|[½⅓⅔¼¾⅕⅛⅜⅝⅞])( ?[½⅓⅔¼¾⅕⅛⅜⅝⅞])?)?$'
+$$;
+revoke all on function public.fh_amount_ok(text) from public, anon, authenticated;
+
+-- One row per ingredient. position keeps the recipe's order; notes holds
+-- anything else worth knowing ("400g", "heaped", "extra virgin"). Deleting a
+-- recipe row deletes its ingredients.
+create table if not exists public.family_hub_meal_ingredients (
+  family_id   text not null,
+  recipe_id   text not null,
+  position    smallint not null check (position between 1 and 80),
+  amount      text not null default '' check (length(amount) <= 30 and public.fh_amount_ok(amount)),
+  measurement text references public.family_hub_measurements (code) on update cascade,
+  ingredient  text not null check (length(btrim(ingredient)) between 1 and 200),
+  notes       text not null default '' check (length(notes) <= 200),
+  primary key (family_id, recipe_id, position),
+  foreign key (family_id, recipe_id) references public.family_hub_meals (family_id, id) on delete cascade
+);
+alter table public.family_hub_meal_ingredients enable row level security;
+revoke all on table public.family_hub_meal_ingredients from anon, authenticated;
+
+-- A database set up by an earlier version of this SQL kept each recipe's
+-- ingredients in one jsonb column of family_hub_meals. Move them into
+-- family_hub_meal_ingredients, then drop that column. Anything that doesn't
+-- fit its new column goes to notes. Runs once: the column is gone afterwards.
+do $$
+begin
+  if exists (select 1 from information_schema.columns
+              where table_schema = 'public' and table_name = 'family_hub_meals' and column_name = 'ingredients') then
+    insert into public.family_hub_meal_ingredients (family_id, recipe_id, position, amount, measurement, ingredient, notes)
+    select x.family_id, x.id, x.n::smallint,
+           case when x.amt_ok then x.amt else '' end,
+           case when x.meas_ok then x.meas end,
+           left(x.item, 200),
+           left(concat_ws(' ',
+                  case when x.amt_ok then null else nullif(x.amt, '') end,
+                  case when x.meas_ok then null else nullif(x.meas, '') end,
+                  nullif(x.note, '')), 200)
+      from (select m.family_id, m.id, e.n,
+                   btrim(e.v->>'item') as item,
+                   btrim(coalesce(e.v->>'note', '')) as note,
+                   left(btrim(coalesce(e.v->>'amount', '')), 30) as amt,
+                   public.fh_amount_ok(left(btrim(coalesce(e.v->>'amount', '')), 30)) as amt_ok,
+                   btrim(coalesce(e.v->>'unit', '')) as meas,
+                   exists (select 1 from public.family_hub_measurements c where c.code = btrim(coalesce(e.v->>'unit', ''))) as meas_ok
+              from public.family_hub_meals m
+              cross join lateral jsonb_array_elements(m.ingredients) with ordinality e(v, n)
+             where m.deleted_at is null and jsonb_typeof(e.v) = 'object'
+               and btrim(coalesce(e.v->>'item', '')) <> '' and e.n <= 80) x
+    on conflict do nothing;
+    alter table public.family_hub_meals drop column ingredients;
+  end if;
+end $$;
+
+-- Every recipe and photo action, for one family that the caller has already
+-- proven they belong to. Actions:
+--   since       {since}        recipes changed since then (all when empty), deleted ones included
+--   save        {recipe}       add or replace one recipe
+--   delete      {id}           mark one recipe deleted
+--   photo_put   {id, data}     store one photo (a JPEG data URL)
+--   photos_get  {ids}          up to 12 photos
+--   prune       {}             drop unused photos and long-deleted recipes
+create or replace function public.fh_internal_meals(fam text, op text, args jsonb, device text)
+returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  a      jsonb := coalesce(args, '{}'::jsonb);
+  r      jsonb;
+  ing    jsonb;
+  amt    text;
+  meas   text;
+  itm    text;
+  extra  text;
+  pos    integer := 0;
+  rid    text;
+  rname  text;
+  src    text;
+  pid    text;
+  pdata  text;
+  since  timestamptz;
+  stamp  timestamptz;
+  n      integer;
+  m      integer;
+begin
+  if fam is null then raise exception 'not on a family list' using errcode = '42501'; end if;
+
+  if op = 'since' then
+    -- Five minutes of overlap: a save that started before the last check but
+    -- finished after it still gets picked up. Re-sending a row is harmless.
+    since := nullif(a->>'since', '')::timestamptz;
+    return jsonb_build_object('now', now(), 'rows', coalesce((
+      select jsonb_agg(case when x.deleted_at is not null
+               then jsonb_build_object('id', x.id, 'deleted', true)
+               else jsonb_build_object('id', x.id, 'name', x.name,
+                      'ingredients', coalesce((
+                        select jsonb_agg(jsonb_build_object('amount', i.amount, 'unit', coalesce(i.measurement, ''),
+                                                            'item', i.ingredient, 'note', i.notes) order by i.position)
+                          from public.family_hub_meal_ingredients i
+                         where i.family_id = x.family_id and i.recipe_id = x.id), '[]'::jsonb),
+                      'instructions', x.instructions, 'memory', x.memory, 'source', x.source,
+                      'photoId', x.photo_id)
+             end order by x.created_at, x.id)
+        from (select * from public.family_hub_meals t
+               where t.family_id = fam
+                 and (since is null or t.updated_at > since - interval '5 minutes')
+               order by t.created_at, t.id
+               limit 3000) x
+    ), '[]'::jsonb));
+
+  elsif op = 'save' then
+    r := a->'recipe';
+    if r is null or jsonb_typeof(r) <> 'object' then raise exception 'the recipe is missing' using errcode = '22023'; end if;
+    rid := r->>'id';
+    if rid is null or rid !~ '^[A-Za-z0-9_-]{1,40}$' then raise exception 'that recipe id is not valid' using errcode = '22023'; end if;
+    rname := left(btrim(coalesce(r->>'name', '')), 120);
+    if rname = '' then raise exception 'give the recipe a name' using errcode = '22023'; end if;
+    src := btrim(coalesce(r->>'source', ''));
+    if length(src) > 2000 or src !~* '^https?://[^[:space:]]+$' then src := null; end if;
+    pid := nullif(r->>'photoId', '');
+    if pid is not null and not exists (select 1 from public.family_hub_photos p where p.family_id = fam and p.id = pid) then
+      raise exception 'that recipe photo has not been uploaded yet' using errcode = '23503';
+    end if;
+    if not exists (select 1 from public.family_hub_meals t where t.family_id = fam and t.id = rid and t.deleted_at is null)
+       and (select count(*) from public.family_hub_meals t where t.family_id = fam and t.deleted_at is null) >= 2000 then
+      raise exception 'this family already has 2000 recipes, the most it can keep' using errcode = '54000';
+    end if;
+    insert into public.family_hub_meals as t
+      (family_id, id, name, instructions, memory, source, photo_id, updated_by)
+    values (fam, rid, rname, left(btrim(coalesce(r->>'instructions', '')), 20000),
+            nullif(left(btrim(coalesce(r->>'memory', '')), 1000), ''), src, pid, left(coalesce(device, ''), 60))
+    on conflict (family_id, id) do update
+      set name = excluded.name,
+          instructions = excluded.instructions, memory = excluded.memory,
+          source = excluded.source, photo_id = excluded.photo_id,
+          deleted_at = null, updated_at = now(), updated_by = excluded.updated_by
+    returning t.updated_at into stamp;
+
+    -- Ingredients: replaced as a whole, in the order sent, at most 80; rows
+    -- without an ingredient are dropped. The app sends amount as numbers only
+    -- and unit as a dropdown code; anything else that arrives goes to the
+    -- front of notes rather than being refused or lost.
+    -- Same transaction as the recipe row: both change, or neither does.
+    delete from public.family_hub_meal_ingredients i where i.family_id = fam and i.recipe_id = rid;
+    if jsonb_typeof(r->'ingredients') = 'array' then
+      for ing in select e.value from jsonb_array_elements(r->'ingredients') e limit 80 loop
+        continue when jsonb_typeof(ing) <> 'object' or btrim(coalesce(ing->>'item', '')) = '';
+        itm  := left(btrim(ing->>'item'), 200);
+        amt  := left(btrim(coalesce(ing->>'amount', '')), 30);
+        meas := nullif(btrim(coalesce(ing->>'unit', '')), '');
+        if meas is not null and not exists (select 1 from public.family_hub_measurements c where c.code = meas) then
+          extra := meas; meas := null;
+        else
+          extra := null;
+        end if;
+        if not public.fh_amount_ok(amt) then extra := concat_ws(' ', amt, extra); amt := ''; end if;
+        pos := pos + 1;
+        insert into public.family_hub_meal_ingredients (family_id, recipe_id, position, amount, measurement, ingredient, notes)
+        values (fam, rid, pos, amt, meas, itm,
+                left(concat_ws(', ', nullif(extra, ''), nullif(btrim(coalesce(ing->>'note', '')), '')), 200));
+      end loop;
+    end if;
+    return jsonb_build_object('updated_at', stamp);
+
+  elsif op = 'delete' then
+    rid := a->>'id';
+    if rid is null or rid !~ '^[A-Za-z0-9_-]{1,40}$' then raise exception 'that recipe id is not valid' using errcode = '22023'; end if;
+    -- Emptied, not removed: the row stays only to tell other devices.
+    update public.family_hub_meals t
+       set deleted_at = now(), updated_at = now(), updated_by = left(coalesce(device, ''), 60),
+           name = '', instructions = '', memory = null, source = null, photo_id = null
+     where t.family_id = fam and t.id = rid and t.deleted_at is null;
+    n := case when found then 1 else 0 end;
+    delete from public.family_hub_meal_ingredients i where i.family_id = fam and i.recipe_id = rid;
+    return jsonb_build_object('deleted', n = 1);
+
+  elsif op = 'photo_put' then
+    pid := a->>'id';
+    pdata := a->>'data';
+    if pid is null or pid !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+      raise exception 'that photo id is not valid' using errcode = '22023';
+    end if;
+    if pdata is null or length(pdata) > 700000 or pdata !~ '^data:image/jpeg;base64,[A-Za-z0-9+/=]+$' then
+      raise exception 'the photo must be a JPEG under 500 KB' using errcode = '22023';
+    end if;
+    -- Same id, same photo: a retry after a dropped connection is not an error.
+    if exists (select 1 from public.family_hub_photos p where p.family_id = fam and p.id = pid) then
+      return jsonb_build_object('stored', 'already-there');
+    end if;
+    if (select count(*) from public.family_hub_photos p where p.family_id = fam) >= 3000 then
+      raise exception 'this family already has 3000 recipe photos, the most it can keep' using errcode = '54000';
+    end if;
+    insert into public.family_hub_photos (family_id, id, data) values (fam, pid, pdata)
+      on conflict (family_id, id) do nothing;
+    return jsonb_build_object('stored', 'added');
+
+  elsif op = 'photos_get' then
+    if jsonb_typeof(a->'ids') <> 'array' then raise exception 'ids must be a list' using errcode = '22023'; end if;
+    return jsonb_build_object('photos', coalesce((
+      select jsonb_agg(jsonb_build_object('id', p.id, 'data', p.data))
+        from public.family_hub_photos p
+       where p.family_id = fam
+         and p.id in (select e.value from jsonb_array_elements_text(a->'ids') e limit 12)
+    ), '[]'::jsonb));
+
+  elsif op = 'prune' then
+    -- A photo is kept for 30 days even when no recipe points at it yet: a
+    -- device may have uploaded it and not saved the recipe (offline, closed).
+    delete from public.family_hub_photos p
+     where p.family_id = fam
+       and p.created_at < now() - interval '30 days'
+       and not exists (select 1 from public.family_hub_meals t where t.family_id = fam and t.photo_id = p.id);
+    get diagnostics n = row_count;
+    delete from public.family_hub_meals t
+     where t.family_id = fam and t.deleted_at < now() - interval '180 days';
+    get diagnostics m = row_count;
+    return jsonb_build_object('photos', n, 'recipes', m);
+  end if;
+
+  raise exception 'unknown recipe action' using errcode = '22023';
+end;
+$$;
+
+-- Signed-in members: the family comes from the sign-in, never from the caller.
+create or replace function public.fh_meals(op text, args jsonb default '{}'::jsonb, device text default '')
+returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare fam text;
+begin
+  select m.family_id into fam from public.family_hub_members m where m.user_id = auth.uid();
+  return public.fh_internal_meals(fam, op, args, device);
+end;
+$$;
+
+-- Family-code devices: the code must name a family that exists.
+create or replace function public.family_hub_meals(fid text, op text, args jsonb default '{}'::jsonb, device text default '')
+returns jsonb
+language plpgsql security definer set search_path = '' as $$
+begin
+  if fid is null or length(fid) < 12
+     or not exists (select 1 from public.family_hub_state s where s.family_id = fid) then
+    raise exception 'family id is not valid' using errcode = '42501';
+  end if;
+  return public.fh_internal_meals(fid, op, args, device);
+end;
+$$;
+
+revoke all on function public.fh_internal_meals(text, text, jsonb, text) from public, anon, authenticated;
+revoke all on function public.fh_meals(text, jsonb, text) from public, anon;
+revoke all on function public.family_hub_meals(text, text, jsonb, text) from public;
+grant execute on function public.fh_meals(text, jsonb, text) to authenticated;
+grant execute on function public.family_hub_meals(text, text, jsonb, text) to anon, authenticated;`;
 
 /* Step two of moving to Google sign-in, run by hand once every device has
    signed in. Until then the family code keeps working, so nobody is cut off
    on the day the update lands. */
 const FAMILY_LOCKDOWN_SQL = `-- Family Hub — finish the switch to Google sign-in.
 -- Run this once every device has signed in. Afterwards the family code no
--- longer opens the board; only signed-in members can. The Apple Reminders
--- bridge (family_hub_add) keeps working: it can only add items, never read.
+-- longer opens the board or the recipes; only signed-in members can. The
+-- Apple Reminders and Share sheet bridge (family_hub_add) keeps working: it
+-- can only add items, never read.
 -- Running the setup SQL again re-opens the family code, so run this after it.
 revoke execute on function public.family_hub_meta(text) from anon, authenticated;
 revoke execute on function public.family_hub_get(text) from anon, authenticated;
-revoke execute on function public.family_hub_put(text, text, bigint, text) from anon, authenticated;`;
+revoke execute on function public.family_hub_put(text, text, bigint, text) from anon, authenticated;
+revoke execute on function public.family_hub_meals(text, text, jsonb, text) from anon, authenticated;`;
 
 /* Turns on the nightly seal. Run once, after the setup SQL. Kept separate
    because it needs the pg_cron extension, which a Supabase project may have to
@@ -10298,18 +11779,37 @@ function attachHandlers(){
   if(mpPrev) mpPrev.onclick = ()=>shiftMealWeek(-1);
   if(mpNext) mpNext.onclick = ()=>shiftMealWeek(1);
   if(mpThisWeek) mpThisWeek.onclick = ()=>shiftMealWeek(null);
-  // Recipes: three ways in (see RECIPES), plus Edit and Remove on each card.
+  // Recipes: four ways in (see RECIPES), the Share sheet inbox, plus Edit and Remove on each card.
   document.querySelectorAll('[data-recipeadd]').forEach(b=>b.onclick = ()=>{
-    if(b.dataset.recipeadd === 'web') recipeWebModal();
-    else recipeModal({ photoFirst: b.dataset.recipeadd === 'photo' });
+    const how = b.dataset.recipeadd;
+    if(how === 'web') recipeWebModal();
+    else if(how === 'paste') recipePasteModal();
+    else recipeModal({ photoFirst: how === 'photo' });
+  });
+  document.querySelectorAll('[data-inboximport]').forEach(b=>b.onclick = ()=>{
+    const link = (state.meals.inbox || []).find(x=>x.id === b.dataset.inboximport);
+    if(link) recipeWebModal({ url: link.url, inboxId: link.id });
+  });
+  document.querySelectorAll('[data-inboxdel]').forEach(b=>b.onclick = ()=>{
+    state.meals.inbox = (state.meals.inbox || []).filter(x=>x.id !== b.dataset.inboxdel);
+    saveState(); render();
+  });
+  // Recipe photos: load the pictures for whatever recipe images this render drew.
+  if(document.querySelector('img[data-photoid]:not([src])')) recipePhotos.hydrate(document);
+  document.querySelectorAll('[data-recipecard]').forEach(d=>d.ontoggle = ()=>{
+    if(!d.isConnected) return;   // replaced by a redraw before this event ran: the new card is the one that counts
+    if(d.open) openRecipeCards.add(d.dataset.recipecard); else openRecipeCards.delete(d.dataset.recipecard);
   });
   document.querySelectorAll('[data-editrecipe]').forEach(b=>b.onclick = ()=>{
     const r = state.meals.recipes.find(x=>x.id === b.dataset.editrecipe);
     if(r) recipeModal({ recipe: r });
   });
   document.querySelectorAll('[data-delrecipe]').forEach(b=>b.onclick = ()=>{
-    state.meals.recipes = state.meals.recipes.filter(r=>r.id!==b.dataset.delrecipe);
-    saveState(); render();
+    const id = b.dataset.delrecipe;
+    state.meals.recipes = state.meals.recipes.filter(r=>r.id!==id);
+    saveState();
+    mealsSync.markDelete(id);   // the table keeps the deletion so other devices drop it too
+    render();
   });
   const pantryAddBtn = document.getElementById('pantryAddBtn');
   if(pantryAddBtn) pantryAddBtn.onclick = ()=>{
@@ -10586,6 +12086,7 @@ function shiftCal(dir){
     resetIdleTimer();
     initGoogleSync();
     initCloudSync();
+    mealsSync.start();              // recipes table + photos: first run shortly after start-up
     refreshWeather();
     /* The Home screen shows a live clock, so nudge it once a minute. */
     setInterval(()=>{

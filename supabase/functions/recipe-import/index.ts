@@ -49,8 +49,8 @@ const LOCAL_ORIGIN = /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/;
 const MAX_BODY_BYTES = 10_000;     // a link and a family code; nothing more
 const MAX_URL_CHARS = 2_000;
 
-// Output ceilings: the recipe lands in the family's synced board, which is one
-// shared document, so nothing a web page sends is kept unbounded.
+// Output ceilings: the recipe is checked and then saved to the family's recipes
+// table (family_hub_meals), so nothing a web page sends is kept unbounded.
 const MAX_NAME_CHARS = 120;
 const MAX_INGREDIENTS = 80;
 const MAX_STEPS = 60;
