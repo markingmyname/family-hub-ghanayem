@@ -567,6 +567,10 @@
   .rc-row{display:flex; gap:6px; align-items:center; margin-bottom:6px;}
   .rc-row .rc-amt-in{flex:0 0 32%; min-width:0;}
   .rc-row .rc-item-in{flex:1; min-width:0;}
+  /* Column labels above the ingredient rows: same widths as the boxes below. */
+  .rc-row.rc-head{margin-bottom:2px; font-size:12px; font-weight:700; color:var(--ink-soft);}
+  .rc-row.rc-head .rc-amt-in, .rc-row.rc-head .rc-item-in{padding-left:4px;}
+  .rc-row.rc-head .rc-head-x{flex:0 0 28px;}
   .rc-opt{font-weight:400; color:var(--ink-soft);}
   .rc-photo-preview{display:block; max-width:100%; max-height:220px; border-radius:8px; margin-bottom:6px;}
   .ai-note{font-size:12px; color:var(--ink-soft); margin:0 0 10px;}
@@ -6958,27 +6962,49 @@ function safeHttpUrl(raw){
   }catch(e){ return null; }
 }
 
-/* Splits one ingredient line into { amount, item }:
-     "1 (15 oz) can black beans" -> "1 (15 oz) can" + "black beans"
-     "1 1/2 cups milk"           -> "1 1/2 cups"    + "milk"
-     "Salt and pepper to taste"  -> ""              + "Salt and pepper to taste"
-   The amount is the leading number (1, 1.5, 1 1/2, ½, 2-3), an optional "(…)"
-   note, and an optional unit word. It's a best guess; the form shows both
-   boxes so the family can fix it. The pattern is built inside the function
-   because this runs while saved data loads, possibly before later script lines. */
+/* Splits one ingredient line into { amount, item }: the measurement (number and
+   unit together) on the left, the ingredient on the right. Examples:
+     "500g cooked chickpeas"         -> "500g"            + "cooked chickpeas"
+     "1 1/2 cups milk"               -> "1 1/2 cups"      + "milk"
+     "1 (15 oz) can black beans"     -> "1 (15 oz) can"   + "black beans"
+     "2 x 400g tins chickpeas"       -> "2 x 400g tins"   + "chickpeas"
+     "200g/7oz plain flour"          -> "200g/7oz"        + "plain flour"
+     "1 heaped tsp za'atar"          -> "1 heaped tsp"    + "za'atar"
+     "a pinch of salt"               -> "a pinch"         + "salt"
+     "2 large eggs"                  -> "2"               + "large eggs"
+     "Salt and pepper to taste"      -> ""                + "Salt and pepper to taste"
+   A measurement is a leading number (1, 1.5, 1 1/2, ½, 1½, 2-3, 2 to 3), then
+   optionally "x 400" (pack size), a "(…)" note, up to two units ("400g tin"),
+   and a second measure after a slash ("/7oz"). A unit may touch the number
+   ("500g"). A size word (heaped, large…) stays with the measurement only when
+   a unit follows it, so "2 large eggs" keeps "large" with the eggs. With no
+   number, only "a"/"an"/"one" + a unit counts ("a pinch"). It's a best guess;
+   the form shows both boxes so the family can fix it. The patterns are built
+   inside the function because this runs while saved data loads, possibly
+   before later script lines. */
 function splitIngredientLine(line){
   const text = String(line || '').replace(/\s+/g, ' ').trim();
+  const frac = '[½⅓⅔¼¾⅕⅛⅜⅝⅞]';
   // Longest forms first: the regex takes the first alternative that fits, so a
   // plain "1" listed first would leave "/2" of "1/2 tsp salt" on the ingredient.
-  const num = '(?:\\d+\\s+\\d+\\/\\d+|\\d+\\/\\d+|\\d+(?:[.,]\\d+)?|[½⅓⅔¼¾⅕⅛⅜⅝⅞])(?:\\s*[½⅓⅔¼¾⅕⅛⅜⅝⅞])?';
-  const unit = 'cups?|c\\.|tablespoons?|tbsps?\\.?|tbs\\.?|tbl\\.?|teaspoons?|tsps?\\.?|fl\\.?\\s?oz\\.?|ounces?|oz\\.?' +
-    '|pounds?|lbs?\\.?|grams?|g|kilograms?|kg|milliliters?|millilitres?|ml|liters?|litres?|quarts?|qts?\\.?' +
-    '|pints?|pts?\\.?|gallons?|pinch(?:es)?|dash(?:es)?|cloves?|cans?|jars?|packages?|pkgs?\\.?|packets?' +
-    '|sticks?|slices?|bunch(?:es)?|heads?|sprigs?|handfuls?|bottles?|bags?|boxes?|containers?|envelopes?' +
-    '|pieces?|fillets?|stalks?|ears?|drops?';
-  // A unit follows a space or a hyphen ("12-ounce package pasta").
-  const re = new RegExp(`^(${num}(?:\\s*(?:-|–|to)\\s*${num})?(?:\\s*\\([^)]*\\))?(?:(?:\\s+|-)(?:${unit})(?=[\\s,]|$))?)\\s*(?:of\\s+)?(.*)$`, 'i');
-  const m = text.match(re);
+  const num = `(?:\\d+\\s+\\d+\\/\\d+|\\d+\\/\\d+|\\d+(?:[.,]\\d+)?|${frac})(?:\\s*${frac})?`;
+  const unit = 'cups?|c\\.|tablespoons?|tbsps?\\.?|tbs\\.?|tbl\\.?|teaspoons?|tsps?\\.?|dessertspoons?|dsp\\.?' +
+    '|fl\\.?\\s?oz\\.?|ounces?|oz\\.?|pounds?|lbs?\\.?|grams?|g|kilograms?|kgs?|mg' +
+    '|milliliters?|millilitres?|ml|centiliters?|centilitres?|cl|deciliters?|decilitres?|dl|liters?|litres?|l' +
+    '|quarts?|qts?\\.?|pints?|pts?\\.?|gallons?|mugs?|glass(?:es)?' +
+    '|pinch(?:es)?|dash(?:es)?|drops?|knobs?|handfuls?|sprigs?|bunch(?:es)?|heads?|cloves?|stalks?|sticks?' +
+    '|slices?|rashers?|pieces?|fillets?|ears?|cans?|tins?|jars?|bottles?|cartons?|packages?|pkgs?\\.?' +
+    '|packets?|sachets?|punnets?|bags?|boxes?|containers?|envelopes?|cm|mm|inch(?:es)?';
+  const size = 'heaped|heaping|level|rounded|scant|generous|good|large|medium|small|big';
+  // One unit: touching the number, after a space, or after a hyphen ("12-ounce").
+  // It must end the word, so "2 garlic" never reads as "2 g" + "arlic".
+  const unitPart = `(?:\\s*|-)(?:(?:${size})\\s+)?(?:${unit})(?=[\\s,/)]|$)`;
+  const qty = `${num}(?:\\s*(?:-|–|to)\\s*${num})?`;
+  const measure = `${qty}(?:\\s*[x×]\\s*${num})?(?:\\s*\\([^)]*\\))?(?:${unitPart}){0,2}(?:\\s*\\/\\s*${num}(?:${unitPart})?)?`;
+
+  const withNumber = new RegExp(`^(${measure})\\s*(?:of\\s+)?(.*)$`, 'i');
+  const withWord = new RegExp(`^((?:a|an|one)\\s+(?:(?:${size})\\s+)?(?:${unit}))(?=[\\s,]|$)\\s*(?:of\\s+)?(.*)$`, 'i');
+  const m = text.match(withNumber) || text.match(withWord);
   if(!m || !m[2]) return { amount: '', item: text };
   return { amount: m[1].trim(), item: m[2].trim() };
 }
@@ -7665,6 +7691,7 @@ function recipeModal(opts){
     </div>
     <div class="field"><label for="rcName">Recipe name</label><input id="rcName" maxlength="120" value="${escapeHtml(base.name || '')}" placeholder="Grandma's chili"></div>
     <div class="field"><label>Ingredients</label>
+      <div class="rc-row rc-head" aria-hidden="true"><span class="rc-amt-in">Measurements</span><span class="rc-item-in">Ingredient</span><span class="rc-head-x"></span></div>
       <div id="rcRows"></div>
       <button class="btn btn-ghost" type="button" id="rcAddRow">+ Add ingredient</button>
     </div>
@@ -7724,8 +7751,8 @@ function recipeModal(opts){
   const drawRows = focusLast=>{
     rowsBox.innerHTML = rows.map((x,i)=>`
       <div class="rc-row">
-        <input class="rc-amt-in" data-rowamt="${i}" maxlength="60" value="${escapeHtml(x.amount)}" placeholder="Amount" aria-label="Amount for ingredient ${i+1}">
-        <input class="rc-item-in" data-rowitem="${i}" maxlength="200" value="${escapeHtml(x.item)}" placeholder="Ingredient" aria-label="Ingredient ${i+1}">
+        <input class="rc-amt-in" data-rowamt="${i}" maxlength="60" value="${escapeHtml(x.amount)}" placeholder="500 g" aria-label="Measurements for ingredient ${i+1}">
+        <input class="rc-item-in" data-rowitem="${i}" maxlength="200" value="${escapeHtml(x.item)}" placeholder="chickpeas" aria-label="Ingredient ${i+1}">
         <button class="row-x" type="button" data-rowdel="${i}" title="Remove this ingredient" aria-label="Remove ingredient ${i+1}">✕</button>
       </div>`).join('');
     rowsBox.querySelectorAll('[data-rowamt]').forEach(el=>{ el.oninput = ()=>{ rows[+el.dataset.rowamt].amount = el.value; }; });
