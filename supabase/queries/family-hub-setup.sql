@@ -831,7 +831,7 @@ create index if not exists family_hub_meals_updated_idx on public.family_hub_mea
 create index if not exists family_hub_meals_photo_idx on public.family_hub_meals (family_id, photo_id) where photo_id is not null;
 
 -- The Measurement dropdown: every code the recipe form offers, following the
--- kitchen conversion charts Mark supplied (ts and Ts are teaspoon and
+-- kitchen conversion charts Mark supplied (tsp and tbsp are teaspoon and
 -- tablespoon). The app has the same list (RECIPE_MEASUREMENTS in index.html);
 -- both are written from one list, so add a measurement in both places. Re-running this updates labels
 -- and order. In the Supabase table editor, the measurement column of
@@ -844,6 +844,13 @@ create table if not exists public.family_hub_measurements (
 );
 alter table public.family_hub_measurements enable row level security;
 revoke all on table public.family_hub_measurements from anon, authenticated;
+-- Teaspoon and tablespoon were ts and Ts for a day; they are tsp and tbsp.
+-- Renaming the code in place carries every saved ingredient with it
+-- (on update cascade). Does nothing once renamed, or on a new database.
+update public.family_hub_measurements set code = 'tsp'
+ where code = 'ts' and not exists (select 1 from public.family_hub_measurements where code = 'tsp');
+update public.family_hub_measurements set code = 'tbsp'
+ where code = 'Ts' and not exists (select 1 from public.family_hub_measurements where code = 'tbsp');
 insert into public.family_hub_measurements (code, label, kind, sort) values
   ('mL', 'mL (milliliter)', 'Metric', 1),
   ('cL', 'cL (centiliter)', 'Metric', 2),
@@ -852,8 +859,8 @@ insert into public.family_hub_measurements (code, label, kind, sort) values
   ('mg', 'mg (milligram)', 'Metric', 5),
   ('g', 'g (gram)', 'Metric', 6),
   ('kg', 'kg (kilogram)', 'Metric', 7),
-  ('ts', 'ts (teaspoon, tsp)', 'US / imperial', 8),
-  ('Ts', 'Ts (tablespoon, tbsp)', 'US / imperial', 9),
+  ('tsp', 'tsp (teaspoon)', 'US / imperial', 8),
+  ('tbsp', 'tbsp (tablespoon)', 'US / imperial', 9),
   ('dsp', 'dsp (dessertspoon)', 'US / imperial', 10),
   ('cup', 'cup (C)', 'US / imperial', 11),
   ('fl oz', 'fl oz (fluid ounce)', 'US / imperial', 12),
@@ -862,8 +869,8 @@ insert into public.family_hub_measurements (code, label, kind, sort) values
   ('pt', 'pt (pint)', 'US / imperial', 15),
   ('qt', 'qt (quart)', 'US / imperial', 16),
   ('gal', 'gal (gallon)', 'US / imperial', 17),
-  ('pinch', 'pinch (1/16 ts)', 'Small amounts', 18),
-  ('dash', 'dash (1/8 ts)', 'Small amounts', 19),
+  ('pinch', 'pinch (1/16 tsp)', 'Small amounts', 18),
+  ('dash', 'dash (1/8 tsp)', 'Small amounts', 19),
   ('drop', 'drop', 'Small amounts', 20),
   ('shake', 'shake (salt or pepper shaker)', 'Small amounts', 21),
   ('spin', 'spin (salt or pepper grinder)', 'Small amounts', 22),

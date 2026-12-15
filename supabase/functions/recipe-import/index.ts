@@ -3,12 +3,15 @@
  * on the Meals tab of Family Hub.
  *
  * WHAT IT DOES
- *   Takes a recipe page's address, downloads the page, and returns the recipe
- *   the site publishes for search engines (schema.org "Recipe" data, which most
- *   recipe sites include). A browser can't download another site's page itself
- *   (cross-origin rules block it), which is why this runs on the server.
- *   No AI and no API key: if a page doesn't publish recipe data, the caller is
- *   told so and can type the recipe or add a photo instead.
+ *   Takes a recipe page's address, downloads the page, and returns its
+ *   recipes. First choice: the recipe the site publishes for search engines
+ *   (schema.org "Recipe" data, which most recipe sites include). When a page
+ *   has none, the page's own text is read instead (page-text.ts): an
+ *   "Ingredients" heading over a list and a "Method" heading over the steps,
+ *   one recipe per sub-heading found in both ("Hummus", "Labneh").
+ *   A browser can't download another site's page itself (cross-origin rules
+ *   block it), which is why this runs on the server. No AI and no API key: if
+ *   a page has neither, the caller is told so and can paste or photograph it.
  *
  * ORDER OF OPERATIONS (cheapest check first)
  *   1. Origin + method check   — no I/O
@@ -29,7 +32,15 @@
  *     replaces it.
  *   - The recipe site itself. Slow sites time out after 12 s; sites that block
  *     automated downloads answer 403, which is reported in plain words.
+ *   - ./page-text.ts (same folder; deployed with this file) for pages with no
+ *     recipe data.
  *   No npm packages: Deno's built-in fetch, URL, and crypto only.
+ *
+ * ANSWER
+ *   { ok: true, data: { recipes: [{ name, ingredients[], instructions[] }],
+ *                       recipe: recipes[0], source, method } }
+ *   method is "recipe-data" or "page-text". `recipe` stays for app versions
+ *   from before `recipes` existed.
  *
  * DEPENDED ON BY
  *   family-hub-app/index.html — callFamilyFunction('recipe-import', { url }).
@@ -37,6 +48,8 @@
  * DEPLOY (once, and again after any change to this file)
  *   npx supabase functions deploy recipe-import
  */
+
+import { pageLines, pageTitle, recipesFromPageText } from "./page-text.ts";
 
 /* =============================== Settings =============================== */
 
@@ -439,15 +452,21 @@ async function downloadPage(start: URL): Promise<{ html: string; url: string }> 
   throw new HttpError(422, "That address redirected too many times.");
 }
 
-async function importRecipe(url: URL): Promise<{ recipe: Recipe; source: string }> {
+type Imported = { recipes: Recipe[]; recipe: Recipe; source: string; method: "recipe-data" | "page-text" };
+
+/* Order: the page's own recipe data first (exact, and what the site intends
+   to be read); the page text only when there is none, because reading text
+   is a best guess. */
+async function importRecipe(url: URL): Promise<Imported> {
   const page = await downloadPage(url);
   const recipe = recipeFromJsonLd(page.html);
-  if (!recipe) {
-    throw new HttpError(422,
-      "That page doesn't share its recipe in a form the app can read. Type it in, or add it from a photo (a screenshot works).",
-      `no Recipe data on ${new URL(page.url).hostname}`);
-  }
-  return { recipe, source: page.url };
+  if (recipe) return { recipes: [recipe], recipe, source: page.url, method: "recipe-data" };
+  const fromText = recipesFromPageText(pageLines(page.html), pageTitle(page.html))
+    .filter((r) => r.name && r.ingredients.length);
+  if (fromText.length) return { recipes: fromText, recipe: fromText[0], source: page.url, method: "page-text" };
+  throw new HttpError(422,
+    "That page doesn't list its ingredients in a way the app can read. Use “Paste text” (copy the recipe from the page), or add it from a photo.",
+    `no Recipe data or Ingredients heading on ${new URL(page.url).hostname}`);
 }
 
 /* ================================ Server ================================ */
@@ -471,8 +490,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
     family = await verifyFamily(req, body);
     const data = await importRecipe(url);
     log("INFO", {
-      event: "imported", family, host, status: 200, ms: Date.now() - started,
-      ingredients: data.recipe.ingredients.length, steps: data.recipe.instructions.length,
+      event: "imported", family, host, status: 200, ms: Date.now() - started, method: data.method,
+      recipes: data.recipes.length, ingredients: data.recipe.ingredients.length, steps: data.recipe.instructions.length,
     });
     return json(200, { ok: true, data }, cors);
   } catch (err) {
