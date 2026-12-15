@@ -89,6 +89,9 @@ async function forgetCode() {
 }
 
 async function main() {
+  // Logged first so the Scripting console shows the script started, even if
+  // a later step fails before any menu can appear.
+  console.log("[FamilyHub] setup started")
   for (;;) {
     const hasCode = !!readCode()
     const items: { label: string; run: () => Promise<void> }[] = [
@@ -115,7 +118,16 @@ async function main() {
   Script.exit()
 }
 
-main().catch(err => {
+// Catch-all: a crash must never look like "nothing happened". Log it, then
+// try to show it on screen; if even the alert API is missing, the console
+// line is the record. Exit only after the person has seen the message.
+main().catch(async err => {
+  const msg = String((err as any)?.message ?? err)
   console.error("[FamilyHub] setup crashed: " + String((err as any)?.stack ?? err))
+  try {
+    await api("Dialog").alert({ title: "Family Hub setup stopped", message: msg })
+  } catch (alertErr) {
+    console.error("[FamilyHub] could not show the error on screen: " + String(alertErr))
+  }
   Script.exit()
 })
