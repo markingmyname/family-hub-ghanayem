@@ -565,11 +565,12 @@
   .rc-shortcut .rc-copy{font-family:'JetBrains Mono', monospace; font-size:12px;}
   /* Recipe form: one row per ingredient, amount box then ingredient box. */
   .rc-row{display:flex; gap:6px; align-items:center; margin-bottom:6px;}
-  .rc-row .rc-amt-in{flex:0 0 32%; min-width:0;}
+  .rc-row .rc-amt-in{flex:0 0 17%; min-width:0;}
+  .rc-row .rc-unit-in{flex:0 0 27%; min-width:0;}
   .rc-row .rc-item-in{flex:1; min-width:0;}
   /* Column labels above the ingredient rows: same widths as the boxes below. */
   .rc-row.rc-head{margin-bottom:2px; font-size:12px; font-weight:700; color:var(--ink-soft);}
-  .rc-row.rc-head .rc-amt-in, .rc-row.rc-head .rc-item-in{padding-left:4px;}
+  .rc-row.rc-head .rc-amt-in, .rc-row.rc-head .rc-unit-in, .rc-row.rc-head .rc-item-in{padding-left:4px;}
   .rc-row.rc-head .rc-head-x{flex:0 0 28px;}
   .rc-opt{font-weight:400; color:var(--ink-soft);}
   .rc-photo-preview{display:block; max-width:100%; max-height:220px; border-radius:8px; margin-bottom:6px;}
@@ -6578,7 +6579,7 @@ function renderRecipes(){
         ${photoImg(r, 'rc-photo', `Photo of the ${escapeHtml(r.name)} recipe`)}
         <div class="rc-label">Ingredients</div>
         ${rows.length
-          ? `<ul class="rc-ings">${rows.map(x=>`<li>${x.amount ? `<span class="rc-amt">${escapeHtml(x.amount)}</span> ` : ''}${escapeHtml(x.item)}</li>`).join('')}</ul>`
+          ? `<ul class="rc-ings">${rows.map(x=>{ const m = [x.amount, x.unit].filter(Boolean).join(' '); return `<li>${m ? `<span class="rc-amt">${escapeHtml(m)}</span> ` : ''}${escapeHtml(x.item)}</li>`; }).join('')}</ul>`
           : `<p class="rc-none">No ingredients added yet.</p>`}
         <div class="rc-label">Instructions</div>
         ${steps.length
@@ -6813,12 +6814,12 @@ function groceryFromMealPlan(){
   let added = 0;
   state.meals.recipes.forEach(r=>{
     if(!wanted.has((r.name||'').trim().toLowerCase())) return;
-    // Each ingredient row becomes one grocery item, with its amount as the quantity.
+    // Each ingredient row becomes one grocery item; amount + measurement is the quantity.
     (r.ingredients||[]).forEach(row=>{
       const key = row.item.toLowerCase();
       if(existing.has(key)) return;
       existing.add(key);
-      addGroceryItem(row.item, row.amount);
+      addGroceryItem(row.item, [row.amount, row.unit].filter(Boolean).join(' '));
       added++;
     });
   });
@@ -6844,7 +6845,7 @@ function groceryFromMealPlan(){
                          tab offers it under "Shared to Family Hub" to import.
    Every recipe has this shape, and normalizeRecipe() enforces it each time
    recipes load, so a recipe can't exist in any other form:
-     { id, name, ingredients: [{ amount, item }], instructions,
+     { id, name, ingredients: [{ amount, unit, item }], instructions,
        memory?, photoId?, source? }
    (photo? -- the photo itself -- only on copies saved by the older version,
    until recipePhotos.migrateInline() moves it out.) Recipes are stored in the
@@ -6859,6 +6860,12 @@ function groceryFromMealPlan(){
 const RECIPE_IMPORT_FN = 'recipe-import';
 const RECIPE_PHOTO_DIM = 1000;        // longest side in px: recipe-card text stays readable
 const RECIPE_PHOTO_QUALITY = 0.6;     // JPEG quality; roughly 60-120 KB per photo
+// Suggested in the Measurement box: metric, then US/imperial, then kitchen counts.
+const RECIPE_UNIT_SUGGESTIONS = [
+  'g', 'kg', 'mg', 'ml', 'l', 'cl', 'dl',
+  'tsp', 'tbsp', 'cup', 'cups', 'fl oz', 'oz', 'lb', 'pint', 'quart', 'gallon',
+  'pinch', 'dash', 'clove', 'cloves', 'can', 'tin', 'jar', 'slice', 'stick', 'bunch', 'handful', 'piece', 'sprig', 'knob', 'package'
+];
 let recipeImportBusy = false;         // one import at a time
 
 /* ---- Reading a recipe photo (OCR) ----
@@ -6962,28 +6969,29 @@ function safeHttpUrl(raw){
   }catch(e){ return null; }
 }
 
-/* Splits one ingredient line into { amount, item }: the measurement (number and
-   unit together) on the left, the ingredient on the right. Examples:
-     "500g cooked chickpeas"         -> "500g"            + "cooked chickpeas"
-     "1 1/2 cups milk"               -> "1 1/2 cups"      + "milk"
-     "1 (15 oz) can black beans"     -> "1 (15 oz) can"   + "black beans"
-     "2 x 400g tins chickpeas"       -> "2 x 400g tins"   + "chickpeas"
-     "200g/7oz plain flour"          -> "200g/7oz"        + "plain flour"
-     "1 heaped tsp za'atar"          -> "1 heaped tsp"    + "za'atar"
-     "a pinch of salt"               -> "a pinch"         + "salt"
-     "2 large eggs"                  -> "2"               + "large eggs"
-     "Salt and pepper to taste"      -> ""                + "Salt and pepper to taste"
-   A measurement is a leading number (1, 1.5, 1 1/2, ½, 1½, 2-3, 2 to 3), then
-   optionally "x 400" (pack size), a "(…)" note, up to two units ("400g tin"),
-   and a second measure after a slash ("/7oz"). A unit may touch the number
-   ("500g"). A size word (heaped, large…) stays with the measurement only when
-   a unit follows it, so "2 large eggs" keeps "large" with the eggs. With no
-   number, only "a"/"an"/"one" + a unit counts ("a pinch"). It's a best guess;
-   the form shows both boxes so the family can fix it. The patterns are built
-   inside the function because this runs while saved data loads, possibly
-   before later script lines. */
-function splitIngredientLine(line){
-  const text = String(line || '').replace(/\s+/g, ' ').trim();
+/* Ingredient rows have three parts, shown as three columns in the recipe form:
+     amount   numbers only: 2, 1.5, 1/2, 1 1/2, ½, 1½, 2-3 (a range)
+     unit     the measurement, metric or US/imperial (g, ml, cups, tbsp, oz),
+              plus kitchen counts (cloves, cans, tins, pinch)
+     item     the ingredient: a food, or a tool such as "baking dish"
+   splitIngredientLine() splits a pasted line:
+     "500g cooked chickpeas"       -> "500"     | "g"            | "cooked chickpeas"
+     "1 1/2 cups milk"             -> "1 1/2"   | "cups"         | "milk"
+     "1 (15 oz) can black beans"   -> "1"       | "(15 oz) can"  | "black beans"
+     "2 x 400g tins chickpeas"     -> "2"       | "400g tins"    | "chickpeas"
+     "200g/7oz plain flour"        -> "200"     | "g/7oz"        | "plain flour"
+     "1 heaped tsp za'atar"        -> "1"       | "heaped tsp"   | "za'atar"
+     "2 to 3 cups broth"           -> "2-3"     | "cups"         | "broth"
+     "a pinch of salt"             -> "1"       | "pinch"        | "salt"
+     "2 large eggs"                -> "2"       | ""             | "large eggs"
+     "Salt and pepper to taste"    -> ""        | ""             | "Salt and pepper to taste"
+   A unit may touch the number ("500g"). A size word (heaped, large…) goes
+   with the unit only when a unit follows it, so "2 large eggs" keeps "large"
+   with the eggs. It's a best guess; the form shows all three boxes so the
+   family can fix it. The patterns are built on first use, not at load,
+   because this runs while saved data loads, possibly before later script lines. */
+function ingredientPatterns(){
+  if(ingredientPatterns.cache) return ingredientPatterns.cache;
   const frac = '[½⅓⅔¼¾⅕⅛⅜⅝⅞]';
   // Longest forms first: the regex takes the first alternative that fits, so a
   // plain "1" listed first would leave "/2" of "1/2 tsp salt" on the ingredient.
@@ -7000,14 +7008,79 @@ function splitIngredientLine(line){
   // It must end the word, so "2 garlic" never reads as "2 g" + "arlic".
   const unitPart = `(?:\\s*|-)(?:(?:${size})\\s+)?(?:${unit})(?=[\\s,/)]|$)`;
   const qty = `${num}(?:\\s*(?:-|–|to)\\s*${num})?`;
-  const measure = `${qty}(?:\\s*[x×]\\s*${num})?(?:\\s*\\([^)]*\\))?(?:${unitPart}){0,2}(?:\\s*\\/\\s*${num}(?:${unitPart})?)?`;
-
-  const withNumber = new RegExp(`^(${measure})\\s*(?:of\\s+)?(.*)$`, 'i');
-  const withWord = new RegExp(`^((?:a|an|one)\\s+(?:(?:${size})\\s+)?(?:${unit}))(?=[\\s,]|$)\\s*(?:of\\s+)?(.*)$`, 'i');
-  const m = text.match(withNumber) || text.match(withWord);
-  if(!m || !m[2]) return { amount: '', item: text };
-  return { amount: m[1].trim(), item: m[2].trim() };
+  ingredientPatterns.cache = {
+    // Groups: 1 amount, 2 pack size after "x", 3 "(…)" note, 4 units, 5 "/second measure", 6 the rest.
+    withNumber: new RegExp(`^(${qty})(?:\\s*[x×]\\s*(${num}))?(\\s*\\([^)]*\\))?((?:${unitPart}){0,2})(\\s*\\/\\s*${num}(?:${unitPart})?)?\\s*(?:of\\s+)?(.*)$`, 'i'),
+    // Groups: 1 the unit (with any size word), 2 the rest.
+    withWord: new RegExp(`^(?:a|an|one)\\s+((?:(?:${size})\\s+)?(?:${unit}))(?=[\\s,]|$)\\s*(?:of\\s+)?(.*)$`, 'i'),
+    numericOnly: new RegExp(`^${qty}$`, 'i')
+  };
+  return ingredientPatterns.cache;
 }
+
+/* The amount, cleaned to the one form the Amount column keeps: single spaces,
+   and a range written with a hyphen ("2 to 3", "2 – 3" -> "2-3"). */
+function cleanAmount(text){
+  return String(text || '').replace(/\s+/g, ' ').trim().replace(/\s*(?:–|-|\bto\b)\s*/gi, '-');
+}
+
+/** True when text is empty or numbers only, the only thing the Amount column may hold. */
+function isNumericAmount(text){
+  const t = String(text || '').trim();
+  return t === '' || ingredientPatterns().numericOnly.test(t);
+}
+
+/* Splits text into { amount, unit, rest }: the leading number, the
+   measurement words that follow it, and whatever is left. null when the
+   text doesn't start with an amount. */
+function splitMeasure(text){
+  const re = ingredientPatterns();
+  const m = text.match(re.withNumber);
+  if(m){
+    const pack = m[2] ? m[2] : '';                                  // "2 x 400g tins": 400 belongs to the unit
+    const unit = (pack + (m[3] || '') + (m[4] || '') + (m[5] || ''))
+      .replace(/\s+/g, ' ').trim().replace(/^-/, '');               // "12-ounce" -> "ounce"
+    if(pack && !(m[3] || m[4] || m[5])){
+      // "2 x 400 chickpeas": no unit to attach the 400 to; "x 400" goes in the
+      // measurement so the amount stays numbers only.
+      return { amount: cleanAmount(m[1]), unit: `x ${pack}`, rest: (m[6] || '').trim() };
+    }
+    return { amount: cleanAmount(m[1]), unit, rest: (m[6] || '').trim() };
+  }
+  const w = text.match(re.withWord);
+  if(w) return { amount: '1', unit: w[1].replace(/\s+/g, ' ').trim(), rest: (w[2] || '').trim() };
+  return null;
+}
+
+/** One pasted line -> { amount, unit, item }. A line that is only a measurement ("2 cups") stays whole on the ingredient side. */
+function splitIngredientLine(line){
+  const text = String(line || '').replace(/\s+/g, ' ').trim();
+  const s = splitMeasure(text);
+  if(!s || !s.rest) return { amount: '', unit: '', item: text };
+  return { amount: s.amount, unit: s.unit, item: s.rest };
+}
+
+/* Makes any { amount, unit, item } row obey the column rules. Saved rows from
+   before the Measurement column hold the whole measurement in `amount`
+   ("500 g", "a pinch"), and someone may type "2 cups" in the Amount box:
+   the words move to `unit`, in front of anything already there. An amount
+   with no number at all ("to taste") moves to `unit` whole. So `amount` is
+   always numbers only, wherever the row came from. */
+function normalizeIngredientRow(x){
+  let amount = String((x && x.amount) || '').replace(/\s+/g, ' ').trim();
+  let unit = String((x && x.unit) || '').replace(/\s+/g, ' ').trim();
+  const item = String((x && x.item) || '').replace(/\s+/g, ' ').trim();
+  if(!isNumericAmount(amount)){
+    const s = splitMeasure(amount);
+    const words = s ? [s.unit, s.rest].filter(Boolean).join(' ') : amount;
+    amount = s ? s.amount : '';
+    unit = [words, unit].filter(Boolean).join(' ');
+  }else{
+    amount = cleanAmount(amount);
+  }
+  return { amount: amount.slice(0, 30), unit: unit.slice(0, 60), item: item.slice(0, 200) };
+}
+
 
 /** Instructions are stored as text, one step per line; numbering typed by hand ("1.", "Step 2:") is dropped for display. */
 function recipeSteps(text){
@@ -7027,7 +7100,7 @@ function normalizeRecipe(r){
   };
   let rows;
   if(Array.isArray(r.ingredients)){
-    rows = r.ingredients.map(x=>({ amount: String((x && x.amount) || '').trim().slice(0, 60), item: String((x && x.item) || '').trim().slice(0, 200) }));
+    rows = r.ingredients.map(normalizeIngredientRow);   // amount numbers only; older "500 g" amounts split here
   }else{
     const text = String(r.ingredients || '');
     rows = (text.includes('\n') ? text.split('\n') : text.split(',')).map(splitIngredientLine);
@@ -7418,6 +7491,7 @@ const mealsSync = {
   _running: null,      // the run in progress; overlapping triggers wait for it, then run once more
   _again: false,
   _kickTimer: null,
+  _kickDue: 0,         // when the scheduled run will start (ms since 1970)
   _lastCheckAt: 0,
   _seq: 0,
   _reported: '',       // last error logged, so a repeating failure is logged once
@@ -7481,10 +7555,16 @@ const mealsSync = {
     this._write(MEALS_OUTBOX_KEY, { family: this.family(), ops });
   },
 
-  /** Schedules a run. `soon` for an edit just made; otherwise a short wait gathers triggers that arrive together. */
+  /* Schedules a run. `soon` for an edit just made; otherwise a short wait
+     gathers triggers that arrive together. A run already due sooner is never
+     pushed back: the board check calls this every few seconds, and without
+     that rule it kept delaying the send of an edit just made. */
   kick(soon){
+    const due = Date.now() + (soon ? 300 : 1500);
+    if(this._kickTimer && this._kickDue <= due) return;
     clearTimeout(this._kickTimer);
-    this._kickTimer = setTimeout(()=>{ this.run(); }, soon ? 300 : 1500);
+    this._kickDue = due;
+    this._kickTimer = setTimeout(()=>{ this._kickTimer = null; this.run(); }, due - Date.now());
   },
 
   /** Wires the triggers: coming back online, and coming back to the app. Called once from init(). */
@@ -7660,8 +7740,9 @@ function recipeModal(opts){
   const editing = o.recipe || null;
   const base = editing || o.prefill || {};
   const src = safeHttpUrl(base.source);
-  let rows = (base.ingredients || []).map(x=>({ amount: x.amount || '', item: x.item || '' }));
-  if(!rows.length) rows = [{ amount: '', item: '' }];
+  // Ingredient rows: { amount (numbers only), unit (the measurement), item }.
+  let rows = (base.ingredients || []).map(normalizeIngredientRow);
+  if(!rows.length) rows = [{ amount: '', unit: '', item: '' }];
   /* The photo, as exactly one of:
        { kind:'none' }
        { kind:'saved', id }          in the photo store already (a saved recipe's photo)
@@ -7691,8 +7772,9 @@ function recipeModal(opts){
     </div>
     <div class="field"><label for="rcName">Recipe name</label><input id="rcName" maxlength="120" value="${escapeHtml(base.name || '')}" placeholder="Grandma's chili"></div>
     <div class="field"><label>Ingredients</label>
-      <div class="rc-row rc-head" aria-hidden="true"><span class="rc-amt-in">Measurements</span><span class="rc-item-in">Ingredient</span><span class="rc-head-x"></span></div>
+      <div class="rc-row rc-head" aria-hidden="true"><span class="rc-amt-in">Amount</span><span class="rc-unit-in">Measurement</span><span class="rc-item-in">Ingredient</span><span class="rc-head-x"></span></div>
       <div id="rcRows"></div>
+      <datalist id="rcUnits">${RECIPE_UNIT_SUGGESTIONS.map(u=>`<option value="${escapeHtml(u)}"></option>`).join('')}</datalist>
       <button class="btn btn-ghost" type="button" id="rcAddRow">+ Add ingredient</button>
     </div>
     <div class="field"><label for="rcInst">Instructions</label><textarea id="rcInst" rows="5" placeholder="One step per line">${escapeHtml(base.instructions || '')}</textarea></div>
@@ -7751,22 +7833,42 @@ function recipeModal(opts){
   const drawRows = focusLast=>{
     rowsBox.innerHTML = rows.map((x,i)=>`
       <div class="rc-row">
-        <input class="rc-amt-in" data-rowamt="${i}" maxlength="60" value="${escapeHtml(x.amount)}" placeholder="500 g" aria-label="Measurements for ingredient ${i+1}">
-        <input class="rc-item-in" data-rowitem="${i}" maxlength="200" value="${escapeHtml(x.item)}" placeholder="chickpeas" aria-label="Ingredient ${i+1}">
+        <input class="rc-amt-in" data-rowamt="${i}" maxlength="30" value="${escapeHtml(x.amount)}" placeholder="2" aria-label="Amount for ingredient ${i+1} (numbers only)">
+        <input class="rc-unit-in" data-rowunit="${i}" maxlength="60" list="rcUnits" autocapitalize="off" value="${escapeHtml(x.unit)}" placeholder="cups" aria-label="Measurement for ingredient ${i+1}">
+        <input class="rc-item-in" data-rowitem="${i}" maxlength="200" value="${escapeHtml(x.item)}" placeholder="flour" aria-label="Ingredient ${i+1}">
         <button class="row-x" type="button" data-rowdel="${i}" title="Remove this ingredient" aria-label="Remove ingredient ${i+1}">✕</button>
       </div>`).join('');
     rowsBox.querySelectorAll('[data-rowamt]').forEach(el=>{ el.oninput = ()=>{ rows[+el.dataset.rowamt].amount = el.value; }; });
+    /* Amount takes numbers only. Words typed into it ("2 cups", "a pinch")
+       move to the front of Measurement once focus leaves the whole row, so
+       nothing shifts while someone is still typing in that row (tapping from
+       Amount to Measurement is staying in the row). normalizeRecipe() applies
+       the same rule on save, so a row can't be stored any other way. */
+    rowsBox.querySelectorAll('.rc-row').forEach((rowEl, i)=>{
+      rowEl.addEventListener('focusout', e=>{
+        if(e.relatedTarget && rowEl.contains(e.relatedTarget)) return;
+        const row = rows[i];
+        if(!row || isNumericAmount(row.amount)) return;
+        const fixed = normalizeIngredientRow(row);
+        row.amount = fixed.amount;
+        row.unit = fixed.unit;
+        rowEl.querySelector('[data-rowamt]').value = row.amount;
+        rowEl.querySelector('[data-rowunit]').value = row.unit;
+        toast('Amount takes numbers only, so the words moved to Measurement.', 'success');
+      });
+    });
+    rowsBox.querySelectorAll('[data-rowunit]').forEach(el=>{ el.oninput = ()=>{ rows[+el.dataset.rowunit].unit = el.value; }; });
     rowsBox.querySelectorAll('[data-rowitem]').forEach(el=>{ el.oninput = ()=>{ rows[+el.dataset.rowitem].item = el.value; }; });
     rowsBox.querySelectorAll('[data-rowdel]').forEach(b=>{
       b.onclick = ()=>{
         rows.splice(+b.dataset.rowdel, 1);
-        if(!rows.length) rows.push({ amount: '', item: '' });
+        if(!rows.length) rows.push({ amount: '', unit: '', item: '' });
         drawRows();
       };
     });
     if(focusLast){ const last = rowsBox.querySelector(`[data-rowamt="${rows.length-1}"]`); if(last) last.focus(); }
   };
-  document.getElementById('rcAddRow').onclick = ()=>{ rows.push({ amount: '', item: '' }); drawRows(true); };
+  document.getElementById('rcAddRow').onclick = ()=>{ rows.push({ amount: '', unit: '', item: '' }); drawRows(true); };
 
   /* "Read the text": OCR the photo on this device and fill the form. Empty
      fields are filled; ingredients and steps already typed are kept, and what
@@ -7798,7 +7900,7 @@ function recipeModal(opts){
       }
       if(!formName.value.trim() && found.name) formName.value = found.name;
       if(found.ingredients.length){
-        rows = rows.filter(x=>x.item.trim() || x.amount.trim()).concat(found.ingredients);
+        rows = rows.filter(x=>x.item.trim() || x.amount.trim() || x.unit.trim()).concat(found.ingredients);
         drawRows();
       }
       if(found.instructions){
@@ -9827,13 +9929,16 @@ begin
     if rid is null or rid !~ '^[A-Za-z0-9_-]{1,40}$' then raise exception 'that recipe id is not valid' using errcode = '22023'; end if;
     rname := left(btrim(coalesce(r->>'name', '')), 120);
     if rname = '' then raise exception 'give the recipe a name' using errcode = '22023'; end if;
-    -- Ingredient rows: amount + ingredient, both trimmed; rows without an
-    -- ingredient are dropped; at most 80.
+    -- Ingredient rows: amount (the number), unit (the measurement) and item
+    -- (the ingredient), all trimmed; rows without an ingredient are dropped;
+    -- at most 80. The app keeps amount to numbers only; the server stores
+    -- what it is sent, within these lengths.
     if jsonb_typeof(r->'ingredients') = 'array' then
       for ing in select e.value from jsonb_array_elements(r->'ingredients') e limit 80 loop
         if jsonb_typeof(ing) = 'object' and btrim(coalesce(ing->>'item', '')) <> '' then
           ings := ings || jsonb_build_array(jsonb_build_object(
-            'amount', left(btrim(coalesce(ing->>'amount', '')), 60),
+            'amount', left(btrim(coalesce(ing->>'amount', '')), 30),
+            'unit',   left(btrim(coalesce(ing->>'unit', '')), 60),
             'item',   left(btrim(ing->>'item'), 200)));
         end if;
       end loop;
