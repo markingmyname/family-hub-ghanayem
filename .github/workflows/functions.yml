@@ -1,0 +1,64 @@
+# Deploy Supabase functions
+#
+# What it does: redeploys the recipe-import Edge Function to the Family Hub
+# Supabase project whenever a change to supabase/functions/ reaches main, so a
+# merged fix is live without anyone running a command. Can also be run by hand:
+# Actions tab -> "Deploy Supabase functions" -> Run workflow.
+#
+# Depends on:
+#   - Repository secret SUPABASE_ACCESS_TOKEN: a Supabase personal access token
+#     (Supabase dashboard -> Account -> Access Tokens). Until it is added, this
+#     workflow skips the deploy and says so in a warning; nothing fails.
+#   - supabase/config.toml, which the CLI reads ([functions.recipe-import]
+#     verify_jwt = false; see the function's header for why).
+#   - The Supabase CLI from npm, major version 2, run with npx (Node comes with
+#     the GitHub runner). --use-api bundles the function on Supabase's side, so
+#     no Docker is needed here.
+#
+# Security: runs only on pushes to main and by hand, never on pull requests, so
+# the token is never handed to code that hasn't been merged. Read-only access
+# to the repository; the token goes only to the deploy step.
+
+name: Deploy Supabase functions
+
+on:
+  push:
+    branches: [main]
+    paths: ["supabase/functions/**", "supabase/config.toml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supabase-functions
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROJECT_REF: seehonmftkpbxemzehmc   # the project the app talks to (public; it's in the app's address)
+    steps:
+      - uses: actions/checkout@v7
+
+      # Without the token there is nothing to deploy with: say so and stop
+      # cleanly rather than fail every merge.
+      - name: Check for the Supabase access token
+        id: token
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          if [ -z "$SUPABASE_ACCESS_TOKEN" ]; then
+            echo "::warning::SUPABASE_ACCESS_TOKEN is not set, so recipe-import was not deployed. Add it under Settings -> Secrets and variables -> Actions (see README)."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy recipe-import
+        if: steps.token.outputs.ready == 'true'
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: npx --yes supabase@2 functions deploy recipe-import --project-ref "$PROJECT_REF" --use-api

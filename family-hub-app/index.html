@@ -8224,6 +8224,11 @@ function recipeWebModal(opts){
     const started = Date.now();
     try{
       const out = await callFamilyFunction(RECIPE_IMPORT_FN, { url: link.href });
+      // No recipe in the page's data or text, but pictures that may show it.
+      if(out.method === 'image'){
+        await importFromPictures(out, o.inboxId, msg=>{ if(document.body.contains(go)) go.textContent = msg; });
+        return;
+      }
       // `recipes` is the list; an older deploy of the function sends only `recipe`.
       const found = (Array.isArray(out.recipes) && out.recipes.length ? out.recipes : [out.recipe])
         .filter(r=>r && typeof r.name === 'string' && r.name.trim() && Array.isArray(r.ingredients));
@@ -8264,6 +8269,38 @@ function recipeWebModal(opts){
   go.onclick = run;
   input.onkeydown = e=>{ if(e.key === 'Enter') run(); };
   if(o.url) run(); else input.focus();
+}
+
+/* A recipe page whose recipe is only a picture (a recipe card, a photo of a
+   cookbook page). recipe-import downloads up to 2 such pictures; each is read
+   here on the phone with the same free text reader as "From a photo", the
+   text is sorted into the recipe form, and the first picture becomes the
+   recipe's photo. Order: shrink each picture first (reading a smaller image
+   is faster and uses less memory), read them one at a time (each reader
+   worker is large), then sort all the text at once. */
+async function importFromPictures(out, inboxId, say){
+  const pics = (Array.isArray(out.images) ? out.images : [])
+    .filter(x=>x && typeof x.dataUrl === 'string' && /^data:image\/(jpeg|png|webp|gif);base64,/.test(x.dataUrl));
+  if(!pics.length) throw new Error('That page had no recipe the app could read. Try “Paste text” instead.');
+  const texts = [];
+  let photo = '';
+  for(let i = 0; i < pics.length; i++){
+    const label = pics.length > 1 ? `Reading picture ${i + 1} of ${pics.length}` : 'Reading the picture';
+    say(`${label}…`);
+    const file = dataUrlToFile(pics[i].dataUrl);
+    const forOcr = await downscaleToDataUrl(file, OCR_MAX_DIM, 0.92);
+    if(!photo) photo = await downscaleToDataUrl(file, RECIPE_PHOTO_DIM, RECIPE_PHOTO_QUALITY);
+    texts.push(await ocrImage(forOcr, (stage, f)=>say(`${label}… ${Math.round(f * 100)}%`)));
+  }
+  const found = parseRecipeText(texts.join('\n'));
+  if(!found.ingredients.length && !found.instructions){
+    throw new Error('Found pictures on that page, but no recipe text in them. Try “Paste text”, or a closer screenshot with “From a photo”.');
+  }
+  recipeModal({
+    prefill: { name: found.name || out.title || 'Recipe', ingredients: found.ingredients, instructions: found.instructions, source: out.source, photo },
+    hint: 'Read from a picture on the page. Picture reading makes mistakes, so check every line before saving.',
+    inboxId
+  });
 }
 
 /* "Paste text": the free workaround for photos and screenshots. iPhone Live

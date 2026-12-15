@@ -9,9 +9,12 @@
  *   has none, the page's own text is read instead (page-text.ts): an
  *   "Ingredients" heading over a list and a "Method" heading over the steps,
  *   one recipe per sub-heading found in both ("Hummus", "Labneh").
- *   A browser can't download another site's page itself (cross-origin rules
- *   block it), which is why this runs on the server. No AI and no API key: if
- *   a page has neither, the caller is told so and can paste or photograph it.
+ *   When the page text holds no recipe either, the pictures most likely to
+ *   show it (a recipe card, a photo of a cookbook page) are downloaded and
+ *   sent back; the app reads their text on the phone.
+ *   A browser can't download another site's page or pictures itself
+ *   (cross-origin rules block it), which is why this runs on the server. No
+ *   AI and no API key: if a page has none of these, the caller is told so.
  *
  * ORDER OF OPERATIONS (cheapest check first)
  *   1. Origin + method check   — no I/O
@@ -38,9 +41,11 @@
  *
  * ANSWER
  *   { ok: true, data: { recipes: [{ name, ingredients[], instructions[] }],
- *                       recipe: recipes[0], source, method } }
- *   method is "recipe-data" or "page-text". `recipe` stays for app versions
- *   from before `recipes` existed.
+ *                       recipe: recipes[0], source, method, title,
+ *                       images: [{ dataUrl, alt }] } }
+ *   method is "recipe-data", "page-text", or "image" (recipes empty, images
+ *   holds up to 2 pictures for the app to read). `recipe` stays for app
+ *   versions from before `recipes` existed.
  *
  * DEPENDED ON BY
  *   family-hub-app/index.html — callFamilyFunction('recipe-import', { url }).
@@ -49,7 +54,7 @@
  *   npx supabase functions deploy recipe-import
  */
 
-import { pageLines, pageTitle, recipesFromPageText } from "./page-text.ts";
+import { pageLines, pageTitle, recipeImages, recipesFromPageText } from "./page-text.ts";
 
 /* =============================== Settings =============================== */
 
@@ -68,6 +73,12 @@ const MAX_NAME_CHARS = 120;
 const MAX_INGREDIENTS = 80;
 const MAX_STEPS = 60;
 const MAX_LINE_CHARS = 1_000;
+
+// Picture limits: 2 pictures of up to 2 MB each, so the answer stays a size
+// a phone downloads quickly.
+const MAX_PICTURES = 2;
+const PICTURE_MAX_BYTES = 2_000_000;
+const PICTURE_TYPES = /^image\/(jpeg|png|webp|gif)$/;
 
 // Page download limits.
 const PAGE_MAX_BYTES = 3_000_000;
@@ -140,7 +151,18 @@ async function readCapped(
   maxBytes: number,
   overflow: "reject" | "truncate",
 ): Promise<string> {
-  if (!stream) return "";
+  // Join into one buffer, then decode once, so a multi-byte character split
+  // across two network chunks still decodes correctly.
+  return new TextDecoder("utf-8").decode(await readBytesCapped(stream, maxBytes, overflow));
+}
+
+/** The bytes of a stream, up to maxBytes; see readCapped for "reject" and "truncate". */
+async function readBytesCapped(
+  stream: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+  overflow: "reject" | "truncate",
+): Promise<Uint8Array> {
+  if (!stream) return new Uint8Array(0);
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -160,15 +182,13 @@ async function readCapped(
   } finally {
     await reader.cancel().catch(() => {/* stream already closed */});
   }
-  // Join into one buffer, then decode once, so a multi-byte character split
-  // across two network chunks still decodes correctly.
   const all = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
     all.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder("utf-8").decode(all);
+  return all;
 }
 
 async function readBody(req: Request): Promise<Record<string, unknown>> {
@@ -452,21 +472,78 @@ async function downloadPage(start: URL): Promise<{ html: string; url: string }> 
   throw new HttpError(422, "That address redirected too many times.");
 }
 
-type Imported = { recipes: Recipe[]; recipe: Recipe; source: string; method: "recipe-data" | "page-text" };
+/* Downloads one picture as a data: URL, with the same protections as the
+   page: every redirect re-checked as a public address, a time limit, a size
+   limit, and only JPEG, PNG, WebP or GIF accepted. */
+async function downloadPicture(start: URL): Promise<string> {
+  let current = safePublicUrl(start.href);
+  for (let hop = 0; hop <= PAGE_MAX_REDIRECTS; hop++) {
+    const res = await fetch(current, {
+      redirect: "manual",
+      signal: AbortSignal.timeout(PAGE_TIMEOUT_MS),
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; FamilyHubRecipeImport/1.0)", "Accept": "image/*" },
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      await res.body?.cancel();
+      if (!location) throw new Error("redirect with no location");
+      current = safePublicUrl(new URL(location, current).href);
+      continue;
+    }
+    const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    if (!res.ok || !PICTURE_TYPES.test(type)) {
+      await res.body?.cancel();
+      throw new Error(`picture ${res.status} ${type || "no type"}`);
+    }
+    const declared = Number(res.headers.get("content-length") ?? "0");
+    if (declared > PICTURE_MAX_BYTES) {
+      await res.body?.cancel();
+      throw new Error(`picture too large (${declared} bytes)`);
+    }
+    const bytes = await readBytesCapped(res.body, PICTURE_MAX_BYTES + 1, "truncate");
+    if (bytes.byteLength > PICTURE_MAX_BYTES) throw new Error("picture too large");
+    // base64 in slices: String.fromCharCode on 2 MB at once overflows the call stack.
+    let bin = "";
+    for (let i = 0; i < bytes.byteLength; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return `data:${type};base64,${btoa(bin)}`;
+  }
+  throw new Error("picture redirected too many times");
+}
+
+type Imported = {
+  recipes: Recipe[];
+  recipe?: Recipe;
+  source: string;
+  title: string;
+  method: "recipe-data" | "page-text" | "image";
+  images?: { dataUrl: string; alt: string }[];
+};
 
 /* Order: the page's own recipe data first (exact, and what the site intends
-   to be read); the page text only when there is none, because reading text
-   is a best guess. */
+   to be read); then the page text (a best guess, but free and instant); then
+   pictures (slowest, and read on the phone), one at a time so a failure on
+   the first doesn't cost the download of the next. */
 async function importRecipe(url: URL): Promise<Imported> {
   const page = await downloadPage(url);
+  const title = pageTitle(page.html);
   const recipe = recipeFromJsonLd(page.html);
-  if (recipe) return { recipes: [recipe], recipe, source: page.url, method: "recipe-data" };
-  const fromText = recipesFromPageText(pageLines(page.html), pageTitle(page.html))
-    .filter((r) => r.name && r.ingredients.length);
-  if (fromText.length) return { recipes: fromText, recipe: fromText[0], source: page.url, method: "page-text" };
+  if (recipe) return { recipes: [recipe], recipe, source: page.url, title, method: "recipe-data" };
+  const fromText = recipesFromPageText(pageLines(page.html), title).filter((r) => r.name && r.ingredients.length);
+  if (fromText.length) return { recipes: fromText, recipe: fromText[0], source: page.url, title, method: "page-text" };
+
+  const images: { dataUrl: string; alt: string }[] = [];
+  for (const pic of recipeImages(page.html, page.url)) {
+    if (images.length >= MAX_PICTURES) break;
+    try {
+      images.push({ dataUrl: await downloadPicture(new URL(pic.url)), alt: pic.alt });
+    } catch (err) {
+      log("WARN", { event: "picture-skipped", host: new URL(pic.url).hostname, detail: errText(err) });
+    }
+  }
+  if (images.length) return { recipes: [], source: page.url, title, method: "image", images };
   throw new HttpError(422,
-    "That page doesn't list its ingredients in a way the app can read. Use “Paste text” (copy the recipe from the page), or add it from a photo.",
-    `no Recipe data or Ingredients heading on ${new URL(page.url).hostname}`);
+    "Couldn't find a recipe on that page: no recipe card, no ingredients list, and no recipe picture. Use “Paste text” (copy the recipe from the page), or a screenshot with “From a photo”.",
+    `nothing found on ${new URL(page.url).hostname}`);
 }
 
 /* ================================ Server ================================ */
@@ -491,7 +568,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const data = await importRecipe(url);
     log("INFO", {
       event: "imported", family, host, status: 200, ms: Date.now() - started, method: data.method,
-      recipes: data.recipes.length, ingredients: data.recipe.ingredients.length, steps: data.recipe.instructions.length,
+      recipes: data.recipes.length, pictures: data.images?.length ?? 0,
+      ingredients: data.recipe?.ingredients.length ?? 0, steps: data.recipe?.instructions.length ?? 0,
     });
     return json(200, { ok: true, data }, cors);
   } catch (err) {
