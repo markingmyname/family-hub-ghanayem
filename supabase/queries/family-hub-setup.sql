@@ -880,13 +880,16 @@ begin
     if rid is null or rid !~ '^[A-Za-z0-9_-]{1,40}$' then raise exception 'that recipe id is not valid' using errcode = '22023'; end if;
     rname := left(btrim(coalesce(r->>'name', '')), 120);
     if rname = '' then raise exception 'give the recipe a name' using errcode = '22023'; end if;
-    -- Ingredient rows: amount + ingredient, both trimmed; rows without an
-    -- ingredient are dropped; at most 80.
+    -- Ingredient rows: amount (the number), unit (the measurement) and item
+    -- (the ingredient), all trimmed; rows without an ingredient are dropped;
+    -- at most 80. The app keeps amount to numbers only; the server stores
+    -- what it is sent, within these lengths.
     if jsonb_typeof(r->'ingredients') = 'array' then
       for ing in select e.value from jsonb_array_elements(r->'ingredients') e limit 80 loop
         if jsonb_typeof(ing) = 'object' and btrim(coalesce(ing->>'item', '')) <> '' then
           ings := ings || jsonb_build_array(jsonb_build_object(
-            'amount', left(btrim(coalesce(ing->>'amount', '')), 60),
+            'amount', left(btrim(coalesce(ing->>'amount', '')), 30),
+            'unit',   left(btrim(coalesce(ing->>'unit', '')), 60),
             'item',   left(btrim(ing->>'item'), 200)));
         end if;
       end loop;
