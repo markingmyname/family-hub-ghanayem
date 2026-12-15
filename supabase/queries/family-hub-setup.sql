@@ -775,7 +775,11 @@ grant execute on function public.fh_get_settings() to authenticated;
 grant execute on function public.fh_put_settings(jsonb) to authenticated;
 
 -- ===== Recipes (the Meals table) and recipe photos =====
--- Recipes live here, one row each, instead of inside the board. The board is
+-- Recipes live in family_hub_meals, one row each, instead of inside the
+-- board. Each recipe's ingredients are rows of family_hub_meal_ingredients,
+-- one per ingredient, with amount, measurement, ingredient and notes as
+-- separate columns; measurement must be a code in family_hub_measurements
+-- (the recipe form's Measurement dropdown). The board is
 -- one document that every device downloads on every change; recipes with
 -- photos made it heavy and capped the family at a few dozen photos. The
 -- weekly plan, pantry and grocery list stay on the board.
@@ -809,7 +813,6 @@ create table if not exists public.family_hub_meals (
   family_id    text not null references public.family_hub_state(family_id) on delete cascade,
   id           text not null check (id ~ '^[A-Za-z0-9_-]{1,40}$'),
   name         text not null default '' check (length(name) <= 120),
-  ingredients  jsonb not null default '[]'::jsonb check (jsonb_typeof(ingredients) = 'array'),
   instructions text not null default '' check (length(instructions) <= 20000),
   memory       text check (length(memory) <= 1000),
   source       text check (length(source) <= 2000),
@@ -827,6 +830,137 @@ revoke all on table public.family_hub_meals from anon, authenticated;
 create index if not exists family_hub_meals_updated_idx on public.family_hub_meals (family_id, updated_at);
 create index if not exists family_hub_meals_photo_idx on public.family_hub_meals (family_id, photo_id) where photo_id is not null;
 
+-- The Measurement dropdown: every code the recipe form offers, following the
+-- kitchen conversion charts Mark supplied (ts and Ts are teaspoon and
+-- tablespoon). The app has the same list (RECIPE_MEASUREMENTS in index.html);
+-- both are written from one list, so add a measurement in both places. Re-running this updates labels
+-- and order. In the Supabase table editor, the measurement column of
+-- family_hub_meal_ingredients offers these as its choices.
+create table if not exists public.family_hub_measurements (
+  code  text primary key check (length(code) between 1 and 20),
+  label text not null,
+  kind  text not null,
+  sort  integer not null
+);
+alter table public.family_hub_measurements enable row level security;
+revoke all on table public.family_hub_measurements from anon, authenticated;
+insert into public.family_hub_measurements (code, label, kind, sort) values
+  ('mL', 'mL (milliliter)', 'Metric', 1),
+  ('cL', 'cL (centiliter)', 'Metric', 2),
+  ('dL', 'dL (deciliter)', 'Metric', 3),
+  ('L', 'L (liter)', 'Metric', 4),
+  ('mg', 'mg (milligram)', 'Metric', 5),
+  ('g', 'g (gram)', 'Metric', 6),
+  ('kg', 'kg (kilogram)', 'Metric', 7),
+  ('ts', 'ts (teaspoon, tsp)', 'US / imperial', 8),
+  ('Ts', 'Ts (tablespoon, tbsp)', 'US / imperial', 9),
+  ('dsp', 'dsp (dessertspoon)', 'US / imperial', 10),
+  ('cup', 'cup (C)', 'US / imperial', 11),
+  ('fl oz', 'fl oz (fluid ounce)', 'US / imperial', 12),
+  ('oz', 'oz (ounce)', 'US / imperial', 13),
+  ('lb', 'lb (pound)', 'US / imperial', 14),
+  ('pt', 'pt (pint)', 'US / imperial', 15),
+  ('qt', 'qt (quart)', 'US / imperial', 16),
+  ('gal', 'gal (gallon)', 'US / imperial', 17),
+  ('pinch', 'pinch (1/16 ts)', 'Small amounts', 18),
+  ('dash', 'dash (1/8 ts)', 'Small amounts', 19),
+  ('drop', 'drop', 'Small amounts', 20),
+  ('shake', 'shake (salt or pepper shaker)', 'Small amounts', 21),
+  ('spin', 'spin (salt or pepper grinder)', 'Small amounts', 22),
+  ('to taste', 'to taste', 'Small amounts', 23),
+  ('clove', 'clove', 'Kitchen counts', 24),
+  ('slice', 'slice', 'Kitchen counts', 25),
+  ('piece', 'piece', 'Kitchen counts', 26),
+  ('stick', 'stick', 'Kitchen counts', 27),
+  ('knob', 'knob', 'Kitchen counts', 28),
+  ('rasher', 'rasher', 'Kitchen counts', 29),
+  ('fillet', 'fillet', 'Kitchen counts', 30),
+  ('handful', 'handful', 'Kitchen counts', 31),
+  ('bunch', 'bunch', 'Kitchen counts', 32),
+  ('head', 'head', 'Kitchen counts', 33),
+  ('sprig', 'sprig', 'Kitchen counts', 34),
+  ('stalk', 'stalk', 'Kitchen counts', 35),
+  ('ear', 'ear', 'Kitchen counts', 36),
+  ('mug', 'mug', 'Kitchen counts', 37),
+  ('glass', 'glass', 'Kitchen counts', 38),
+  ('can', 'can', 'Packages', 39),
+  ('tin', 'tin', 'Packages', 40),
+  ('jar', 'jar', 'Packages', 41),
+  ('bottle', 'bottle', 'Packages', 42),
+  ('carton', 'carton', 'Packages', 43),
+  ('package', 'package', 'Packages', 44),
+  ('packet', 'packet', 'Packages', 45),
+  ('sachet', 'sachet', 'Packages', 46),
+  ('bag', 'bag', 'Packages', 47),
+  ('box', 'box', 'Packages', 48),
+  ('container', 'container', 'Packages', 49),
+  ('envelope', 'envelope', 'Packages', 50),
+  ('punnet', 'punnet', 'Packages', 51),
+  ('cm', 'cm (centimeter)', 'Length', 52),
+  ('mm', 'mm (millimeter)', 'Length', 53),
+  ('inch', 'inch', 'Length', 54)
+on conflict (code) do update set label = excluded.label, kind = excluded.kind, sort = excluded.sort;
+
+-- What the Amount column may hold: nothing, or numbers only -- 2, 1.5, 1,5,
+-- 1/2, 1 1/2, a fraction sign (½), 1½, and ranges of those (2-3). The app
+-- writes amounts in exactly this form (cleanAmount in index.html).
+create or replace function public.fh_amount_ok(v text)
+returns boolean
+language sql immutable set search_path = '' as $$
+  select v = '' or v ~ '^([0-9]+ [0-9]+/[0-9]+|[0-9]+/[0-9]+|[0-9]+([.,][0-9]+)?|[½⅓⅔¼¾⅕⅛⅜⅝⅞])( ?[½⅓⅔¼¾⅕⅛⅜⅝⅞])?(-([0-9]+ [0-9]+/[0-9]+|[0-9]+/[0-9]+|[0-9]+([.,][0-9]+)?|[½⅓⅔¼¾⅕⅛⅜⅝⅞])( ?[½⅓⅔¼¾⅕⅛⅜⅝⅞])?)?$'
+$$;
+revoke all on function public.fh_amount_ok(text) from public, anon, authenticated;
+
+-- One row per ingredient. position keeps the recipe's order; notes holds
+-- anything else worth knowing ("400g", "heaped", "extra virgin"). Deleting a
+-- recipe row deletes its ingredients.
+create table if not exists public.family_hub_meal_ingredients (
+  family_id   text not null,
+  recipe_id   text not null,
+  position    smallint not null check (position between 1 and 80),
+  amount      text not null default '' check (length(amount) <= 30 and public.fh_amount_ok(amount)),
+  measurement text references public.family_hub_measurements (code) on update cascade,
+  ingredient  text not null check (length(btrim(ingredient)) between 1 and 200),
+  notes       text not null default '' check (length(notes) <= 200),
+  primary key (family_id, recipe_id, position),
+  foreign key (family_id, recipe_id) references public.family_hub_meals (family_id, id) on delete cascade
+);
+alter table public.family_hub_meal_ingredients enable row level security;
+revoke all on table public.family_hub_meal_ingredients from anon, authenticated;
+
+-- A database set up by an earlier version of this SQL kept each recipe's
+-- ingredients in one jsonb column of family_hub_meals. Move them into
+-- family_hub_meal_ingredients, then drop that column. Anything that doesn't
+-- fit its new column goes to notes. Runs once: the column is gone afterwards.
+do $$
+begin
+  if exists (select 1 from information_schema.columns
+              where table_schema = 'public' and table_name = 'family_hub_meals' and column_name = 'ingredients') then
+    insert into public.family_hub_meal_ingredients (family_id, recipe_id, position, amount, measurement, ingredient, notes)
+    select x.family_id, x.id, x.n::smallint,
+           case when x.amt_ok then x.amt else '' end,
+           case when x.meas_ok then x.meas end,
+           left(x.item, 200),
+           left(concat_ws(' ',
+                  case when x.amt_ok then null else nullif(x.amt, '') end,
+                  case when x.meas_ok then null else nullif(x.meas, '') end,
+                  nullif(x.note, '')), 200)
+      from (select m.family_id, m.id, e.n,
+                   btrim(e.v->>'item') as item,
+                   btrim(coalesce(e.v->>'note', '')) as note,
+                   left(btrim(coalesce(e.v->>'amount', '')), 30) as amt,
+                   public.fh_amount_ok(left(btrim(coalesce(e.v->>'amount', '')), 30)) as amt_ok,
+                   btrim(coalesce(e.v->>'unit', '')) as meas,
+                   exists (select 1 from public.family_hub_measurements c where c.code = btrim(coalesce(e.v->>'unit', ''))) as meas_ok
+              from public.family_hub_meals m
+              cross join lateral jsonb_array_elements(m.ingredients) with ordinality e(v, n)
+             where m.deleted_at is null and jsonb_typeof(e.v) = 'object'
+               and btrim(coalesce(e.v->>'item', '')) <> '' and e.n <= 80) x
+    on conflict do nothing;
+    alter table public.family_hub_meals drop column ingredients;
+  end if;
+end $$;
+
 -- Every recipe and photo action, for one family that the caller has already
 -- proven they belong to. Actions:
 --   since       {since}        recipes changed since then (all when empty), deleted ones included
@@ -842,7 +976,11 @@ declare
   a      jsonb := coalesce(args, '{}'::jsonb);
   r      jsonb;
   ing    jsonb;
-  ings   jsonb := '[]'::jsonb;
+  amt    text;
+  meas   text;
+  itm    text;
+  extra  text;
+  pos    integer := 0;
   rid    text;
   rname  text;
   src    text;
@@ -862,7 +1000,12 @@ begin
     return jsonb_build_object('now', now(), 'rows', coalesce((
       select jsonb_agg(case when x.deleted_at is not null
                then jsonb_build_object('id', x.id, 'deleted', true)
-               else jsonb_build_object('id', x.id, 'name', x.name, 'ingredients', x.ingredients,
+               else jsonb_build_object('id', x.id, 'name', x.name,
+                      'ingredients', coalesce((
+                        select jsonb_agg(jsonb_build_object('amount', i.amount, 'unit', coalesce(i.measurement, ''),
+                                                            'item', i.ingredient, 'note', i.notes) order by i.position)
+                          from public.family_hub_meal_ingredients i
+                         where i.family_id = x.family_id and i.recipe_id = x.id), '[]'::jsonb),
                       'instructions', x.instructions, 'memory', x.memory, 'source', x.source,
                       'photoId', x.photo_id)
              end order by x.created_at, x.id)
@@ -880,20 +1023,6 @@ begin
     if rid is null or rid !~ '^[A-Za-z0-9_-]{1,40}$' then raise exception 'that recipe id is not valid' using errcode = '22023'; end if;
     rname := left(btrim(coalesce(r->>'name', '')), 120);
     if rname = '' then raise exception 'give the recipe a name' using errcode = '22023'; end if;
-    -- Ingredient rows: amount (the number), unit (the measurement) and item
-    -- (the ingredient), all trimmed; rows without an ingredient are dropped;
-    -- at most 80. The app keeps amount to numbers only; the server stores
-    -- what it is sent, within these lengths.
-    if jsonb_typeof(r->'ingredients') = 'array' then
-      for ing in select e.value from jsonb_array_elements(r->'ingredients') e limit 80 loop
-        if jsonb_typeof(ing) = 'object' and btrim(coalesce(ing->>'item', '')) <> '' then
-          ings := ings || jsonb_build_array(jsonb_build_object(
-            'amount', left(btrim(coalesce(ing->>'amount', '')), 30),
-            'unit',   left(btrim(coalesce(ing->>'unit', '')), 60),
-            'item',   left(btrim(ing->>'item'), 200)));
-        end if;
-      end loop;
-    end if;
     src := btrim(coalesce(r->>'source', ''));
     if length(src) > 2000 or src !~* '^https?://[^[:space:]]+$' then src := null; end if;
     pid := nullif(r->>'photoId', '');
@@ -905,15 +1034,40 @@ begin
       raise exception 'this family already has 2000 recipes, the most it can keep' using errcode = '54000';
     end if;
     insert into public.family_hub_meals as t
-      (family_id, id, name, ingredients, instructions, memory, source, photo_id, updated_by)
-    values (fam, rid, rname, ings, left(btrim(coalesce(r->>'instructions', '')), 20000),
+      (family_id, id, name, instructions, memory, source, photo_id, updated_by)
+    values (fam, rid, rname, left(btrim(coalesce(r->>'instructions', '')), 20000),
             nullif(left(btrim(coalesce(r->>'memory', '')), 1000), ''), src, pid, left(coalesce(device, ''), 60))
     on conflict (family_id, id) do update
-      set name = excluded.name, ingredients = excluded.ingredients,
+      set name = excluded.name,
           instructions = excluded.instructions, memory = excluded.memory,
           source = excluded.source, photo_id = excluded.photo_id,
           deleted_at = null, updated_at = now(), updated_by = excluded.updated_by
     returning t.updated_at into stamp;
+
+    -- Ingredients: replaced as a whole, in the order sent, at most 80; rows
+    -- without an ingredient are dropped. The app sends amount as numbers only
+    -- and unit as a dropdown code; anything else that arrives goes to the
+    -- front of notes rather than being refused or lost.
+    -- Same transaction as the recipe row: both change, or neither does.
+    delete from public.family_hub_meal_ingredients i where i.family_id = fam and i.recipe_id = rid;
+    if jsonb_typeof(r->'ingredients') = 'array' then
+      for ing in select e.value from jsonb_array_elements(r->'ingredients') e limit 80 loop
+        continue when jsonb_typeof(ing) <> 'object' or btrim(coalesce(ing->>'item', '')) = '';
+        itm  := left(btrim(ing->>'item'), 200);
+        amt  := left(btrim(coalesce(ing->>'amount', '')), 30);
+        meas := nullif(btrim(coalesce(ing->>'unit', '')), '');
+        if meas is not null and not exists (select 1 from public.family_hub_measurements c where c.code = meas) then
+          extra := meas; meas := null;
+        else
+          extra := null;
+        end if;
+        if not public.fh_amount_ok(amt) then extra := concat_ws(' ', amt, extra); amt := ''; end if;
+        pos := pos + 1;
+        insert into public.family_hub_meal_ingredients (family_id, recipe_id, position, amount, measurement, ingredient, notes)
+        values (fam, rid, pos, amt, meas, itm,
+                left(concat_ws(', ', nullif(extra, ''), nullif(btrim(coalesce(ing->>'note', '')), '')), 200));
+      end loop;
+    end if;
     return jsonb_build_object('updated_at', stamp);
 
   elsif op = 'delete' then
@@ -922,9 +1076,11 @@ begin
     -- Emptied, not removed: the row stays only to tell other devices.
     update public.family_hub_meals t
        set deleted_at = now(), updated_at = now(), updated_by = left(coalesce(device, ''), 60),
-           name = '', ingredients = '[]'::jsonb, instructions = '', memory = null, source = null, photo_id = null
+           name = '', instructions = '', memory = null, source = null, photo_id = null
      where t.family_id = fam and t.id = rid and t.deleted_at is null;
-    return jsonb_build_object('deleted', found);
+    n := case when found then 1 else 0 end;
+    delete from public.family_hub_meal_ingredients i where i.family_id = fam and i.recipe_id = rid;
+    return jsonb_build_object('deleted', n = 1);
 
   elsif op = 'photo_put' then
     pid := a->>'id';
