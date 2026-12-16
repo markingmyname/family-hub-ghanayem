@@ -6871,7 +6871,7 @@ const RECIPE_PHOTO_QUALITY = 0.6;     // JPEG quality; roughly 60-120 KB per pho
 /* The Measurement dropdown, grouped as shown. Must match the
    family_hub_measurements rows in CLOUD_SETUP_SQL: the database refuses any
    other code. Both are written from one list (units follow the kitchen
-   conversion charts Mark supplied; ts and Ts are teaspoon and tablespoon).
+   conversion charts Mark supplied; tsp and tbsp are teaspoon and tablespoon).
    plural: the word used on recipe cards above 1 ("2 cups"); null keeps the code. */
 const RECIPE_MEASUREMENTS = [
   { code: "mL", label: "mL (milliliter)", group: "Metric", plural: null },
@@ -6881,8 +6881,8 @@ const RECIPE_MEASUREMENTS = [
   { code: "mg", label: "mg (milligram)", group: "Metric", plural: null },
   { code: "g", label: "g (gram)", group: "Metric", plural: null },
   { code: "kg", label: "kg (kilogram)", group: "Metric", plural: null },
-  { code: "ts", label: "ts (teaspoon, tsp)", group: "US / imperial", plural: null },
-  { code: "Ts", label: "Ts (tablespoon, tbsp)", group: "US / imperial", plural: null },
+  { code: "tsp", label: "tsp (teaspoon)", group: "US / imperial", plural: null },
+  { code: "tbsp", label: "tbsp (tablespoon)", group: "US / imperial", plural: null },
   { code: "dsp", label: "dsp (dessertspoon)", group: "US / imperial", plural: null },
   { code: "cup", label: "cup (C)", group: "US / imperial", plural: "cups" },
   { code: "fl oz", label: "fl oz (fluid ounce)", group: "US / imperial", plural: null },
@@ -6891,8 +6891,8 @@ const RECIPE_MEASUREMENTS = [
   { code: "pt", label: "pt (pint)", group: "US / imperial", plural: null },
   { code: "qt", label: "qt (quart)", group: "US / imperial", plural: null },
   { code: "gal", label: "gal (gallon)", group: "US / imperial", plural: null },
-  { code: "pinch", label: "pinch (1/16 ts)", group: "Small amounts", plural: "pinches" },
-  { code: "dash", label: "dash (1/8 ts)", group: "Small amounts", plural: "dashes" },
+  { code: "pinch", label: "pinch (1/16 tsp)", group: "Small amounts", plural: "pinches" },
+  { code: "dash", label: "dash (1/8 tsp)", group: "Small amounts", plural: "dashes" },
   { code: "drop", label: "drop", group: "Small amounts", plural: "drops" },
   { code: "shake", label: "shake (salt or pepper shaker)", group: "Small amounts", plural: "shakes" },
   { code: "spin", label: "spin (salt or pepper grinder)", group: "Small amounts", plural: "spins" },
@@ -7043,12 +7043,12 @@ function safeHttpUrl(raw){
    on the list go to the note, so nothing is lost:
      "500g cooked chickpeas"        -> 500  | g     | cooked chickpeas | 
      "1 1/2 cups milk", "1 1/2 C"   -> 1 1/2| cup   | milk             | 
-     "2 tbsp olive oil", "2 T oil"  -> 2    | Ts    | olive oil        | 
-     "1 tsp salt", "1 t salt"       -> 1    | ts    | salt             | 
+     "2 tbsp olive oil", "2 T oil"  -> 2    | tbsp  | olive oil        | 
+     "1 tsp salt", "1 t salt"       -> 1    | tsp   | salt             | 
      "1 x 400g tin chopped tomatoes"-> 1    | tin   | chopped tomatoes | 400g
      "1 (15 oz) can black beans"    -> 1    | can   | black beans      | 15 oz
      "200g/7oz plain flour"         -> 200  | g     | plain flour      | 7oz
-     "1 heaped tsp za'atar"         -> 1    | ts    | za'atar          | heaped
+     "1 heaped tsp za'atar"         -> 1    | tsp   | za'atar          | heaped
      "a pinch of salt"              -> 1    | pinch | salt             | 
      "2 large eggs"                 -> 2    |       | large eggs       | 
      "Salt and pepper to taste"     ->      |       | Salt and pepper to taste |
@@ -7090,18 +7090,19 @@ function ingredientPatterns(){
 
 /* The RECIPE_MEASUREMENTS code for a unit word as written, or '' when it
    isn't one. Case matters only where cooks use it: T, Ts and Tbs are
-   tablespoons; t and ts are teaspoons. */
+   tablespoons; t and ts are teaspoons (ts/Ts were also this app's own codes
+   for a day, so recipes saved then convert too). */
 function measurementCode(word){
   const raw = String(word || '').replace(/\s+/g, ' ').trim().replace(/\.$/, '');
   if(!raw) return '';
-  if(/^(T|Ts|TS|Tbs|TBS|TBSP|Tbsp)$/.test(raw)) return 'Ts';
-  if(/^(t|ts)$/.test(raw)) return 'ts';
+  if(/^(T|Ts|TS|Tbs|TBS|TBSP|Tbsp)$/.test(raw)) return 'tbsp';
+  if(/^(t|ts)$/.test(raw)) return 'tsp';
   const w = raw.toLowerCase();
   const table = measurementCode.table || (measurementCode.table = (()=>{
     const m = {};
     const add = (code, words)=>words.split('|').forEach(x=>{ m[x] = code; });
-    add('ts', 'tsp|tsps|teaspoon|teaspoons');
-    add('Ts', 'tbsp|tbsps|tbs|tbl|tablespoon|tablespoons');
+    add('tsp', 'tsp|tsps|teaspoon|teaspoons');
+    add('tbsp', 'tbsp|tbsps|tbs|tbl|tablespoon|tablespoons');
     add('dsp', 'dsp|dessertspoon|dessertspoons');
     add('mL', 'ml|mls|milliliter|milliliters|millilitre|millilitres');
     add('cL', 'cl|centiliter|centiliters|centilitre|centilitres');
@@ -7237,8 +7238,8 @@ function normalizeIngredientRow(x){
 
 /* The <option>s for one row's Measurement dropdown: none, then the list in
    its groups, with `selected` marked. A closed dropdown shows only the code
-   ("ts", "mL"), which fits the narrow column; the full label ("ts (teaspoon,
-   tsp)") is swapped in while the list is open (see measurementLabels). Labels
+   ("tsp", "mL"), which fits the narrow column; the full label ("tsp
+   (teaspoon)") is swapped in while the list is open (see measurementLabels). Labels
    are fixed text from RECIPE_MEASUREMENTS, escaped all the same. */
 function measurementOptions(selected){
   const groups = [];
@@ -7257,7 +7258,7 @@ function measurementLabels(select, long){
   select.querySelectorAll('option[data-long]').forEach(o=>{ o.textContent = long ? o.dataset.long : o.value; });
 }
 
-/* "2 cups", "1 cup", "500 g", "2 ts": the amount and measurement as read on a
+/* "2 cups", "1 cup", "500 g", "2 tsp": the amount and measurement as read on a
    recipe card or grocery list. Word measurements are plural above 1;
    abbreviations never are. */
 function ingredientQuantity(row){
@@ -7920,6 +7921,8 @@ const mealsSync = {
      recipeModal({ prefill, hint })         check an imported or pasted recipe
      recipeModal({ prefill, hint, inboxId}) ...one shared from the Share sheet;
                                             saving clears it from the inbox
+     recipeModal({ prefill, hint, next })   ...one of several from one page:
+                                            next() opens the following one after Save
      recipeModal({ recipe })                edit a saved recipe */
 function recipeModal(opts){
   const o = opts || {};
@@ -8154,6 +8157,8 @@ function recipeModal(opts){
       mealsSync.markSave(recipe.id);
       closeModal(); render();
       toast(`Saved “${name}” to recipes 📖`, 'success');
+      // Several recipes from one page: the next one opens once this form has closed.
+      if(typeof o.next === 'function') setTimeout(o.next, 0);
     }catch(err){
       const msg = (err && err.message) || 'That recipe couldn\'t be saved.';
       toast(msg, 'error');
@@ -8166,8 +8171,12 @@ function recipeModal(opts){
   };
 }
 
-/* "From a website": paste a recipe page's address, the recipe-import function
-   copies the page's own recipe data, and the recipe form opens filled in.
+/* "From a website": paste a recipe page's address; the recipe-import function
+   reads the page's own recipe data or, when it has none, the page's text
+   (an Ingredients heading over a list, a Method heading over the steps).
+   Each recipe found opens in the recipe form to check; a page holding
+   several (Hummus and Labneh under one breakfast) opens them one after
+   another, the next after each Save. Cancel skips the rest.
      recipeWebModal()                 empty box
      recipeWebModal({ url, inboxId }) a link shared from the Share sheet:
                                       filled in and started straight away
@@ -8215,16 +8224,38 @@ function recipeWebModal(opts){
     const started = Date.now();
     try{
       const out = await callFamilyFunction(RECIPE_IMPORT_FN, { url: link.href });
-      recipeModal({
-        prefill: {
-          name: out.recipe.name,
-          ingredients: (out.recipe.ingredients || []).map(splitIngredientLine),
-          instructions: (out.recipe.instructions || []).join('\n'),
-          source: out.source
-        },
-        hint: 'Copied from the page\'s own recipe card. Check the amounts before saving.',
-        inboxId: o.inboxId
-      });
+      // No recipe in the page's data or text, but pictures that may show it.
+      if(out.method === 'image'){
+        await importFromPictures(out, o.inboxId, msg=>{ if(document.body.contains(go)) go.textContent = msg; });
+        return;
+      }
+      // `recipes` is the list; an older deploy of the function sends only `recipe`.
+      const found = (Array.isArray(out.recipes) && out.recipes.length ? out.recipes : [out.recipe])
+        .filter(r=>r && typeof r.name === 'string' && r.name.trim() && Array.isArray(r.ingredients));
+      if(!found.length) throw new Error('That page had no recipe the app could read. Try “Paste text” instead.');
+      const fromText = out.method === 'page-text';
+      const openRecipe = i=>{
+        const r = found[i];
+        const hint = [fromText
+          ? 'Read from the page\'s text (it has no recipe card). Check every line before saving.'
+          : 'Copied from the page\'s own recipe card. Check the amounts before saving.'];
+        if(found.length > 1){
+          hint.push(`Recipe ${i + 1} of ${found.length} from this page.`);
+          if(i + 1 < found.length) hint.push(`“${found[i + 1].name}” opens after you save; Cancel skips the rest.`);
+        }
+        recipeModal({
+          prefill: {
+            name: r.name,
+            ingredients: (r.ingredients || []).map(splitIngredientLine),
+            instructions: (r.instructions || []).join('\n'),
+            source: out.source
+          },
+          hint: hint.join(' '),
+          inboxId: i === 0 ? o.inboxId : undefined,   // the shared link is used up by the first save
+          next: i + 1 < found.length ? ()=>openRecipe(i + 1) : null
+        });
+      };
+      openRecipe(0);
     }catch(err){
       const msg = (err && err.message) || 'That recipe couldn\'t be imported.';
       toast(o.inboxId ? `${msg} You can open the page, screenshot it, and use “From a photo” or “Paste text”.` : msg, 'error');
@@ -8238,6 +8269,38 @@ function recipeWebModal(opts){
   go.onclick = run;
   input.onkeydown = e=>{ if(e.key === 'Enter') run(); };
   if(o.url) run(); else input.focus();
+}
+
+/* A recipe page whose recipe is only a picture (a recipe card, a photo of a
+   cookbook page). recipe-import downloads up to 2 such pictures; each is read
+   here on the phone with the same free text reader as "From a photo", the
+   text is sorted into the recipe form, and the first picture becomes the
+   recipe's photo. Order: shrink each picture first (reading a smaller image
+   is faster and uses less memory), read them one at a time (each reader
+   worker is large), then sort all the text at once. */
+async function importFromPictures(out, inboxId, say){
+  const pics = (Array.isArray(out.images) ? out.images : [])
+    .filter(x=>x && typeof x.dataUrl === 'string' && /^data:image\/(jpeg|png|webp|gif);base64,/.test(x.dataUrl));
+  if(!pics.length) throw new Error('That page had no recipe the app could read. Try “Paste text” instead.');
+  const texts = [];
+  let photo = '';
+  for(let i = 0; i < pics.length; i++){
+    const label = pics.length > 1 ? `Reading picture ${i + 1} of ${pics.length}` : 'Reading the picture';
+    say(`${label}…`);
+    const file = dataUrlToFile(pics[i].dataUrl);
+    const forOcr = await downscaleToDataUrl(file, OCR_MAX_DIM, 0.92);
+    if(!photo) photo = await downscaleToDataUrl(file, RECIPE_PHOTO_DIM, RECIPE_PHOTO_QUALITY);
+    texts.push(await ocrImage(forOcr, (stage, f)=>say(`${label}… ${Math.round(f * 100)}%`)));
+  }
+  const found = parseRecipeText(texts.join('\n'));
+  if(!found.ingredients.length && !found.instructions){
+    throw new Error('Found pictures on that page, but no recipe text in them. Try “Paste text”, or a closer screenshot with “From a photo”.');
+  }
+  recipeModal({
+    prefill: { name: found.name || out.title || 'Recipe', ingredients: found.ingredients, instructions: found.instructions, source: out.source, photo },
+    hint: 'Read from a picture on the page. Picture reading makes mistakes, so check every line before saving.',
+    inboxId
+  });
 }
 
 /* "Paste text": the free workaround for photos and screenshots. iPhone Live
@@ -10075,7 +10138,7 @@ create index if not exists family_hub_meals_updated_idx on public.family_hub_mea
 create index if not exists family_hub_meals_photo_idx on public.family_hub_meals (family_id, photo_id) where photo_id is not null;
 
 -- The Measurement dropdown: every code the recipe form offers, following the
--- kitchen conversion charts Mark supplied (ts and Ts are teaspoon and
+-- kitchen conversion charts Mark supplied (tsp and tbsp are teaspoon and
 -- tablespoon). The app has the same list (RECIPE_MEASUREMENTS in index.html);
 -- both are written from one list, so add a measurement in both places. Re-running this updates labels
 -- and order. In the Supabase table editor, the measurement column of
@@ -10088,6 +10151,13 @@ create table if not exists public.family_hub_measurements (
 );
 alter table public.family_hub_measurements enable row level security;
 revoke all on table public.family_hub_measurements from anon, authenticated;
+-- Teaspoon and tablespoon were ts and Ts for a day; they are tsp and tbsp.
+-- Renaming the code in place carries every saved ingredient with it
+-- (on update cascade). Does nothing once renamed, or on a new database.
+update public.family_hub_measurements set code = 'tsp'
+ where code = 'ts' and not exists (select 1 from public.family_hub_measurements where code = 'tsp');
+update public.family_hub_measurements set code = 'tbsp'
+ where code = 'Ts' and not exists (select 1 from public.family_hub_measurements where code = 'tbsp');
 insert into public.family_hub_measurements (code, label, kind, sort) values
   ('mL', 'mL (milliliter)', 'Metric', 1),
   ('cL', 'cL (centiliter)', 'Metric', 2),
@@ -10096,8 +10166,8 @@ insert into public.family_hub_measurements (code, label, kind, sort) values
   ('mg', 'mg (milligram)', 'Metric', 5),
   ('g', 'g (gram)', 'Metric', 6),
   ('kg', 'kg (kilogram)', 'Metric', 7),
-  ('ts', 'ts (teaspoon, tsp)', 'US / imperial', 8),
-  ('Ts', 'Ts (tablespoon, tbsp)', 'US / imperial', 9),
+  ('tsp', 'tsp (teaspoon)', 'US / imperial', 8),
+  ('tbsp', 'tbsp (tablespoon)', 'US / imperial', 9),
   ('dsp', 'dsp (dessertspoon)', 'US / imperial', 10),
   ('cup', 'cup (C)', 'US / imperial', 11),
   ('fl oz', 'fl oz (fluid ounce)', 'US / imperial', 12),
@@ -10106,8 +10176,8 @@ insert into public.family_hub_measurements (code, label, kind, sort) values
   ('pt', 'pt (pint)', 'US / imperial', 15),
   ('qt', 'qt (quart)', 'US / imperial', 16),
   ('gal', 'gal (gallon)', 'US / imperial', 17),
-  ('pinch', 'pinch (1/16 ts)', 'Small amounts', 18),
-  ('dash', 'dash (1/8 ts)', 'Small amounts', 19),
+  ('pinch', 'pinch (1/16 tsp)', 'Small amounts', 18),
+  ('dash', 'dash (1/8 tsp)', 'Small amounts', 19),
   ('drop', 'drop', 'Small amounts', 20),
   ('shake', 'shake (salt or pepper shaker)', 'Small amounts', 21),
   ('spin', 'spin (salt or pepper grinder)', 'Small amounts', 22),
