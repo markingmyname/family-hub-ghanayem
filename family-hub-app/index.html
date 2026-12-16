@@ -6991,36 +6991,200 @@ async function ocrImage(source, onProgress){
   }
 }
 
-/* Sorts OCR text into the recipe format. With "Ingredients" / "Directions"
-   (or "Instructions", "Method", "Steps", "Preparation") headings, lines go
-   where the headings say. Without them, lines that start with an amount are
-   ingredients and the rest are steps. The first plain line before any heading
-   is taken as the name. Lines the camera wrapped mid-sentence are joined back
-   into one step. A best guess that the family checks in the form. */
-function parseRecipeText(text){
-  const lines = String(text || '').split(/\r?\n/)
-    .map(l=>l.replace(/^[\s•·▪●○◦*>-]+/, '').replace(/\s+/g, ' ').trim())
+/* Sorts pasted or photographed recipe text into recipes. Handles three kinds
+   of text:
+     - A whole web page copied with Select All (menus, ratings, "Jump to
+       recipe", ads and comments included): finds the Ingredients section
+       and the Directions after it, and ignores the rest.
+     - A recipe alone (typed, or copied from a note or an email).
+     - Text read from a photo, which may have no headings at all: lines that
+       start with an amount are ingredients, the rest are steps.
+   Returns a list of recipes, { name, ingredients: rows, instructions }; more
+   than one when a page holds several recipes under matching sub-headings in
+   both sections (Zaytoun's Hummus and Labneh). A best guess, checked by the
+   family in the form.
+   Order of work: find the Ingredients marker first (no marker: the simple
+   reading, at once); then the Directions marker after it; then the recipe's
+   name, found from the part above. Only then are the two sections read. */
+const PASTE_INGREDIENTS_HEAD = /^(?:the\s+)?(?:ingredients?|what you(?:'|’)?ll need|what you need|you(?:'|’)?ll need|you will need|shopping list)(?:\s+(?:for|list)\b[^:]{0,40})?\s*:?$/i;
+const PASTE_METHOD_HEAD = /^(?:method|instructions?|directions?|preparation|steps|how to make(?: it| them)?|cooking instructions|procedure)\s*:?$/i;
+// Where the recipe part of a page ends.
+const PASTE_STOP = /^(?:nutrition(?: facts| information| info)?|notes?|recipe notes|cook(?:'|’)?s notes?|(?:recipe )?tips?(?: and tricks)?|reviews?(?: \(\d+\))?|related(?: recipes)?|you(?:'|’)?ll also love|you (?:may|might) also like|more recipes|similar recipes|did you make this|i made it|rate this|photos? of|frequently asked questions|faqs?|storage|how to store|equipment|editorial contributions|comments?|leave a (?:reply|comment)|keywords?)\b/i;
+// Page furniture that turns up between the sections: recipe scaling buttons,
+// unit switches, yields, "keep screen awake" toggles, ads.
+const PASTE_JUNK = /^(?:\d+(?:\/\d+)?\s*x|us|metric|us customary|original recipe.*|ingredient amounts are automatically adjusted.*|keep screen awake|cook mode|jump to (?:recipe|video)|print(?: recipe)?|save(?: recipe)?|pin(?: recipe)?|rate(?: recipe)?|share|email|advertisement|ad|scroll to continue.*|add all ingredients to.*|shop (?:this|ingredients).*|buy ingredients.*|serves \d+|servings?:? ?\d*|yields?:? .*|makes \d+.*|step \d+|step)$/i;
+// Lines that sit just under a recipe's title on most pages.
+const PASTE_META = /^(?:by\s+\S|updated on|published|posted on|prep time|cook time|total time|servings?|yield|jump to recipe|\d(?:\.\d)?\s*\(\d[\d,]*\)|\d[\d,]* (?:ratings?|reviews?))/i;
+const PASTE_NOT_TITLE = /^(?:skip to content|search|menu|home|recipes?|sign in|log in|subscribe|newsletter|close|keep screen awake|jump to recipe|print|save|rate|share|ingredients?|directions?|method|instructions?)$/i;
+
+/** Text split into lines, single-spaced, without bullets and tick boxes. */
+function pasteLines(text){
+  return String(text || '').split(/\r?\n/)
+    .map(l=>l.replace(/^[\s•·▪●○◦*>▢☐□✓✔-]+/, '').replace(/\s+/g, ' ').trim())
     .filter(l=>l.length > 1);
-  const ingHead = /^ingredients?\b[:\s]*$/i;
-  const stepHead = /^(instructions?|directions?|method|steps|preparation)\b[:\s]*$/i;
-  const looksLikeIngredient = l=>l.length <= 90 && splitIngredientLine(l).amount !== '';
-  let name = '', section = 'auto';
+}
+
+/** Reads like an ingredient: has an amount the splitter can find. */
+function pasteHasAmount(l){
+  return l.length <= 140 && splitIngredientLine(l).amount !== '';
+}
+
+/* Looks like a recipe's title: 2 to 14 words, no full stop or colon at the
+   end, mostly letters, not page furniture. */
+function pasteTitleLike(l){
+  const words = l.split(' ');
+  return words.length >= 2 && words.length <= 14 && l.length <= 100 && /^[\p{L}\d"'“‘(]/u.test(l) &&
+    !/[.!?:,;]$/.test(l) && !PASTE_NOT_TITLE.test(l) && !PASTE_META.test(l) && !PASTE_JUNK.test(l) &&
+    (l.replace(/[^\d]/g, '').length / l.length) < 0.3 && !/^https?:/i.test(l);
+}
+
+/* A sub-heading in a section ("Creamy Herb Chicken Soup", "For the sauce:"):
+   short, no amount, Title Case or ending in a colon. "Fresh parsley" isn't
+   one: its second word isn't capitalised. */
+function pasteSubHeading(l){
+  if(l.length > 50 || pasteHasAmount(l)) return false;
+  if(/:$/.test(l)) return true;
+  const words = l.split(' ').filter(w=>w.length > 3);
+  return l.split(' ').length <= 6 && words.length > 0 && words.every(w=>/^[\p{Lu}\d]/u.test(w)) && !/[.!?,]$/.test(l);
+}
+
+/** "For the sauce:" -> "sauce", for matching across the two sections. */
+function pasteKey(l){ return l.replace(/:$/, '').replace(/^for (?:the )?/i, '').trim().toLowerCase(); }
+function pasteName(l){ const t = l.replace(/:$/, '').replace(/^for (?:the )?/i, '').trim(); return t.charAt(0).toUpperCase() + t.slice(1); }
+
+/* The recipe's name: the title-like line nearest above the first line that
+   usually sits under a title ("By …", ratings, "Prep time"); with none of
+   those, the nearest title-like line above the Ingredients marker; failing
+   that, a short line just above it ("Hummus"). '' when nothing fits: the
+   family types it. */
+function pasteFindName(lines, ingAt){
+  const metaAt = lines.slice(0, ingAt).findIndex(l=>PASTE_META.test(l));
+  const until = metaAt >= 0 ? metaAt : ingAt;
+  for(let i = until - 1; i >= 0; i--) if(pasteTitleLike(lines[i])) return lines[i].slice(0, 120);
+  const above = lines[ingAt - 1];
+  return above && above.length <= 60 && !PASTE_JUNK.test(above) && !PASTE_NOT_TITLE.test(above) && !/[.!?:,;]$/.test(above) ? above : '';
+}
+
+/* A line that is an ingredient, not a count on the page ("5 Reviews",
+   "30 mins", "8 servings"): it has an amount, and a measurement or a real
+   ingredient word after it. */
+function pasteRealIngredient(l){
+  if(!pasteHasAmount(l)) return false;
+  const row = splitIngredientLine(l);
+  return !!row.unit || (row.item.length >= 3 && !/^(?:reviews?|photos?|ratings?|mins?|minutes?|hrs?|hours?|servings?|calories|comments?|people|portions?)\b/i.test(row.item));
+}
+
+/* The Ingredients marker that heads the recipe: the first one where at
+   least two of the next four lines (page furniture skipped) are real
+   ingredients. A menu link that also says "Ingredients" isn't. */
+function pasteFindIngredients(lines){
+  for(let i = 0; i < lines.length; i++){
+    if(lines[i].length > 60 || !PASTE_INGREDIENTS_HEAD.test(lines[i])) continue;
+    const next = [];
+    for(let j = i + 1; j < lines.length && next.length < 4; j++) if(!PASTE_JUNK.test(lines[j])) next.push(lines[j]);
+    if(next.filter(pasteRealIngredient).length >= 2) return i;
+  }
+  return -1;
+}
+
+/* Steps a page or camera wrapped onto two lines become one: a line that
+   starts in lower case after one that doesn't end a sentence. */
+function pasteJoinWrapped(steps){
+  const out = [];
+  for(const s of steps){
+    const prev = out[out.length - 1];
+    if(prev && !/[.!?:)]$/.test(prev) && /^[a-z(]/.test(s)) out[out.length - 1] = `${prev} ${s}`;
+    else out.push(s);
+  }
+  return out;
+}
+
+/** The simple reading, for text with no Ingredients marker (photos, short notes). */
+function pasteWithoutMarkers(lines){
+  let name = '';
   const ingredients = [], steps = [];
   for(const line of lines){
-    if(ingHead.test(line)){ section = 'ing'; continue; }
-    if(stepHead.test(line)){ section = 'steps'; continue; }
-    if(!name && section === 'auto' && !looksLikeIngredient(line)){ name = line.slice(0, 120); continue; }
-    const target = section === 'ing' ? 'ing'
-                 : section === 'steps' ? 'steps'
-                 : (looksLikeIngredient(line) ? 'ing' : 'steps');
-    if(target === 'ing'){ ingredients.push(line); continue; }
-    // A line that starts lowercase after a step that didn't end a sentence is
-    // the same step, wrapped onto a new line by the page.
-    const prev = steps[steps.length - 1];
-    if(prev && !/[.!?:]$/.test(prev) && /^[a-z(]/.test(line)) steps[steps.length - 1] = prev + ' ' + line;
-    else steps.push(line);
+    if(PASTE_METHOD_HEAD.test(line)) continue;
+    if(!name && !pasteHasAmount(line)){ name = line.slice(0, 120); continue; }
+    if(pasteHasAmount(line) && line.length <= 90) ingredients.push(line); else steps.push(line);
   }
-  return { name, ingredients: ingredients.map(splitIngredientLine), instructions: steps.join('\n') };
+  return [{ name, ingredients: ingredients.map(splitIngredientLine), instructions: pasteJoinWrapped(steps).join('\n') }];
+}
+
+function recipesFromText(text){
+  // "Ingredients: 2 cups flour" on one line becomes the marker, then the line.
+  const lines = [];
+  for(const l of pasteLines(text)){
+    const m = /^(ingredients?|method|instructions?|directions?)\s*[:–-]\s*(.+)$/i.exec(l);
+    if(m){ lines.push(m[1]); lines.push(m[2]); } else lines.push(l);
+  }
+  const ingAt = pasteFindIngredients(lines);
+  if(ingAt < 0) return pasteWithoutMarkers(lines);
+  let methodAt = -1;
+  for(let i = ingAt + 1; i < lines.length; i++) if(lines[i].length <= 60 && PASTE_METHOD_HEAD.test(lines[i])){ methodAt = i; break; }
+  const title = pasteFindName(lines, ingAt);
+
+  // Ingredients: everything up to Directions except page furniture and long
+  // sentences, grouped under sub-headings that are followed by an amount.
+  const ingGroups = [{ key: '', name: '', items: [] }];
+  const ingEnd = methodAt >= 0 ? methodAt : lines.length;
+  let end = ingEnd;
+  for(let i = ingAt + 1; i < ingEnd; i++){
+    const l = lines[i];
+    if(PASTE_JUNK.test(l)) continue;
+    // No Directions heading: the first sentence without an amount starts the steps.
+    if(methodAt < 0 && (PASTE_STOP.test(l) || (/[.!?]$/.test(l) && l.split(' ').length >= 4 && !pasteHasAmount(l)))){ end = i; break; }
+    if(l.length > 140 || (/[.!?]$/.test(l) && l.split(' ').length > 10)) continue;   // a sentence about the recipe, not an ingredient
+    const next = lines.slice(i + 1, ingEnd).find(x=>!PASTE_JUNK.test(x));
+    if(pasteSubHeading(l) && next && pasteHasAmount(next)){ ingGroups.push({ key: pasteKey(l), name: pasteName(l), items: [] }); continue; }
+    ingGroups[ingGroups.length - 1].items.push(l);
+  }
+  const groups = ingGroups.filter(g=>g.items.length);
+  if(!groups.length) return pasteWithoutMarkers(lines);
+
+  // Directions: until the page moves on. "Step 1" lines only separate steps.
+  // Short lines with no full stop are photo credits and captions, unless they
+  // name one of the recipe's own parts.
+  const known = new Set(groups.map(g=>g.key).filter(Boolean));
+  const stepGroups = [{ key: '', items: [] }];
+  const stepsFrom = methodAt >= 0 ? methodAt + 1 : end;
+  for(let i = stepsFrom; i < lines.length; i++){
+    const l = lines[i];
+    if(l.length <= 60 && PASTE_STOP.test(l)) break;
+    if(PASTE_JUNK.test(l)) continue;
+    if(known.has(pasteKey(l))){ stepGroups.push({ key: pasteKey(l), items: [] }); continue; }
+    if(!/[.!?)]$/.test(l) && l.split(' ').length <= 6) continue;
+    stepGroups[stepGroups.length - 1].items.push(l);
+    if(stepGroups.reduce((n, g)=>n + g.items.length, 0) >= 60) break;
+  }
+  const toRows = (items, note)=>items.slice(0, 80).map(x=>{
+    const row = splitIngredientLine(x);
+    return note ? Object.assign(row, { note: [note, row.note].filter(Boolean).join(', ') }) : row;
+  });
+
+  // Several parts with their own steps: one recipe each.
+  const named = groups.filter(g=>g.key && stepGroups.some(s=>s.key === g.key && s.items.length));
+  if(named.length > 1 && named.length === groups.filter(g=>g.key).length){
+    return named.slice(0, 6).map(g=>({
+      name: g.name,
+      ingredients: toRows(g.items, ''),
+      instructions: pasteJoinWrapped(stepGroups.filter(s=>s.key === g.key).flatMap(s=>s.items)).join('\n')
+    }));
+  }
+  // One recipe. With several parts ("Soup", "Dumplings"), each ingredient's
+  // note says which part it's for.
+  const labelled = groups.filter(g=>g.key).length > 1;
+  return [{
+    name: title,
+    ingredients: groups.flatMap(g=>toRows(g.items, labelled && g.name ? `for ${g.name}` : '')).slice(0, 80),
+    instructions: pasteJoinWrapped(stepGroups.flatMap(s=>s.items)).slice(0, 60).join('\n')
+  }];
+}
+
+/* One recipe from text, for callers that read a single recipe (a photo's
+   text): the first of recipesFromText. */
+function parseRecipeText(text){
+  return recipesFromText(text)[0];
 }
 
 /** An http(s) URL object, or null for anything else (javascript:, data:, junk). */
@@ -8181,6 +8345,31 @@ function recipeModal(opts){
      recipeWebModal({ url, inboxId }) a link shared from the Share sheet:
                                       filled in and started straight away
    Also shows how to set up the Share sheet Shortcut, with this family's values. */
+/* Opens found recipes in the recipe form one after another: saving one
+   opens the next, Cancel skips the rest. Used by "From a website" and
+   "Paste text", which can both find several recipes on one page.
+   found: [{ name, ingredients: rows, instructions: text }]
+   opts:  { source, inboxId, hint }  hint is the sentence shown on every
+          recipe; "Recipe i of n" is added when there are several. */
+function openRecipeQueue(found, opts){
+  const o = opts || {};
+  const openRecipe = i=>{
+    const r = found[i];
+    const hint = [o.hint || ''];
+    if(found.length > 1){
+      hint.push(`Recipe ${i + 1} of ${found.length}.`);
+      if(i + 1 < found.length) hint.push(`“${found[i + 1].name || 'The next one'}” opens after you save; Cancel skips the rest.`);
+    }
+    recipeModal({
+      prefill: { name: r.name, ingredients: r.ingredients, instructions: r.instructions, source: o.source || '' },
+      hint: hint.filter(Boolean).join(' '),
+      inboxId: i === 0 ? o.inboxId : undefined,   // a shared link is used up by the first save
+      next: i + 1 < found.length ? ()=>openRecipe(i + 1) : null
+    });
+  };
+  openRecipe(0);
+}
+
 function recipeWebModal(opts){
   const o = opts || {};
   const fam = mealsSync.family();
@@ -8233,34 +8422,29 @@ function recipeWebModal(opts){
       const found = (Array.isArray(out.recipes) && out.recipes.length ? out.recipes : [out.recipe])
         .filter(r=>r && typeof r.name === 'string' && r.name.trim() && Array.isArray(r.ingredients));
       if(!found.length) throw new Error('That page had no recipe the app could read. Try “Paste text” instead.');
-      const fromText = out.method === 'page-text';
-      const openRecipe = i=>{
-        const r = found[i];
-        const hint = [fromText
+      // The function sends ingredient lines and steps as lists of text.
+      openRecipeQueue(found.map(r=>({
+        name: r.name,
+        ingredients: r.ingredients.map(splitIngredientLine),
+        instructions: (Array.isArray(r.instructions) ? r.instructions : []).join('\n')
+      })), {
+        source: out.source,
+        inboxId: o.inboxId,
+        hint: out.method === 'page-text'
           ? 'Read from the page\'s text (it has no recipe card). Check every line before saving.'
-          : 'Copied from the page\'s own recipe card. Check the amounts before saving.'];
-        if(found.length > 1){
-          hint.push(`Recipe ${i + 1} of ${found.length} from this page.`);
-          if(i + 1 < found.length) hint.push(`“${found[i + 1].name}” opens after you save; Cancel skips the rest.`);
-        }
-        recipeModal({
-          prefill: {
-            name: r.name,
-            ingredients: (r.ingredients || []).map(splitIngredientLine),
-            instructions: (r.instructions || []).join('\n'),
-            source: out.source
-          },
-          hint: hint.join(' '),
-          inboxId: i === 0 ? o.inboxId : undefined,   // the shared link is used up by the first save
-          next: i + 1 < found.length ? ()=>openRecipe(i + 1) : null
-        });
-      };
-      openRecipe(0);
+          : 'Copied from the page\'s own recipe card. Check the amounts before saving.'
+      });
     }catch(err){
       const msg = (err && err.message) || 'That recipe couldn\'t be imported.';
-      toast(o.inboxId ? `${msg} You can open the page, screenshot it, and use “From a photo” or “Paste text”.` : msg, 'error');
       try{ dailyLog.event('error', msg, { kind: 'recipe-import', host: link.hostname, ms: Date.now() - started }); }
       catch(_){ /* logging must never be the thing that breaks the page */ }
+      // The site turned the importer away (bot protection). The family's own
+      // browser isn't turned away, so Paste text takes over with the address.
+      if(/blocks automatic downloads/i.test(msg)){
+        recipePasteModal({ url: link.href, inboxId: o.inboxId, blockedHost: link.hostname.replace(/^www\./, '') });
+        return;
+      }
+      toast(o.inboxId ? `${msg} You can open the page, screenshot it, and use “From a photo” or “Paste text”.` : msg, 'error');
       if(document.body.contains(go)){ go.disabled = false; go.textContent = 'Import'; }
     }finally{
       recipeImportBusy = false;
@@ -8303,27 +8487,50 @@ async function importFromPictures(out, inboxId, say){
   });
 }
 
-/* "Paste text": the free workaround for photos and screenshots. iPhone Live
-   Text reads the text in a photo on the device (often better than the in-app
-   reader, and with nothing to download); the family copies it and pastes it
-   here. parseRecipeText() sorts it into the recipe form to check. */
-function recipePasteModal(){
+/* "Paste text": for photos (iPhone Live Text copies the words in a photo),
+   and for recipe pages the importer can't download. On such a page the
+   family uses Select All and Copy in their own browser, which the site
+   doesn't block, and pastes the whole page here: recipesFromText() finds
+   the Ingredients and Directions and skips menus, ratings and comments.
+   opts: { url, inboxId, blockedHost }  all optional; blockedHost is set
+   when "From a website" was turned away and handed the address over. */
+const RECIPE_PASTE_MAX = 200000;   // a whole page with comments; read in well under a second
+function recipePasteModal(opts){
+  const o = opts || {};
+  const intro = o.blockedHost
+    ? `<p class="ai-note"><strong>${escapeHtml(o.blockedHost)}</strong> doesn't let the app download its pages, but you can copy it yourself. Open the page in your browser, tap <strong>Select All</strong> (or press and hold, then Select All), tap <strong>Copy</strong>, and paste it all below. The app keeps the Ingredients and Directions and skips the rest.</p>`
+    : `<p class="ai-note">From a web page: open it in your browser, <strong>Select All</strong>, <strong>Copy</strong>, and paste it all here; the app keeps the Ingredients and Directions and skips the rest. From a photo on iPhone: open it in Photos, press and hold on the text, tap <strong>Select All</strong>, then <strong>Copy</strong>.</p>`;
   openModal(`
     <h3>Paste a recipe's text</h3>
-    <p class="ai-note">On iPhone: open the photo or screenshot in Photos, press and hold on the recipe text (or tap the text-scan button), tap <strong>Select All</strong>, then <strong>Copy</strong>. Paste it below. Text copied from a web page, an email, or a note works too.</p>
-    <div class="field"><label for="rpText">Recipe text</label><textarea id="rpText" rows="10" maxlength="30000" placeholder="Paste the recipe here"></textarea></div>
+    ${intro}
+    <div class="field"><label for="rpText">Recipe text</label><textarea id="rpText" rows="10" maxlength="${RECIPE_PASTE_MAX}" placeholder="Paste the recipe or the whole page here"></textarea></div>
+    <div class="field"><label for="rpUrl">Page address (optional)</label><input id="rpUrl" type="url" inputmode="url" autocomplete="off" placeholder="https://…" value="${escapeHtml(o.url || '')}"></div>
     <div class="modal-actions">
       <button class="btn btn-ghost" id="rpCancel">Cancel</button>
       <button class="btn btn-primary" id="rpGo">Fill in the recipe</button>
     </div>`);
   const box = document.getElementById('rpText');
+  const urlBox = document.getElementById('rpUrl');
   document.getElementById('rpCancel').onclick = closeModal;
   document.getElementById('rpGo').onclick = ()=>{
     const text = box.value.trim();
     if(!text){ toast('Paste the recipe text first.', 'error'); box.focus(); return; }
-    const found = parseRecipeText(text);
-    recipeModal({
-      prefill: found,
+    // The address is only kept as the recipe's source, and only a real web address.
+    const rawUrl = urlBox.value.trim();
+    const src = rawUrl ? safeHttpUrl(rawUrl) : null;
+    if(rawUrl && !src){ toast('The page address should start with https://', 'error'); urlBox.focus(); return; }
+    let found;
+    try{ found = recipesFromText(text); }
+    catch(err){
+      try{ dailyLog.event('error', 'paste parse failed', { kind: 'recipe-paste', len: text.length, err: String(err && err.message || err) }); }catch(_){ /* never break on logging */ }
+      found = [{ name: '', ingredients: [], instructions: text.slice(0, 20000) }];
+    }
+    if(!found.some(r=>r.ingredients.length || r.instructions)){
+      toast('No recipe found in that text. Check that the Ingredients part was copied.', 'error'); box.focus(); return;
+    }
+    openRecipeQueue(found, {
+      source: src ? src.href : '',
+      inboxId: o.inboxId,
       hint: 'Filled in from the text you pasted. Check that ingredients and steps landed in the right place before saving.'
     });
   };
