@@ -458,7 +458,7 @@ async function downloadPage(start: URL): Promise<{ html: string; url: string }> 
       const blocked = res.status === 401 || res.status === 403 || res.status === 429;
       throw new HttpError(422,
         blocked
-          ? "That site blocks automatic downloads. Add the recipe from a photo (a screenshot works) instead."
+          ? "That site blocks automatic downloads. Copy the page in your browser and use “Paste text” instead."
           : `That site answered with an error (${res.status}).`,
         `page ${current.hostname} ${res.status}`);
     }
